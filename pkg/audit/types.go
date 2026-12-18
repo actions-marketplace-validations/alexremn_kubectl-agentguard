@@ -1,0 +1,336 @@
+// Package audit resolves RBAC grants, evaluates the AG001-AG008 rules against them, and explains or narrows
+// the permissions of one subject.
+package audit
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+
+	"github.com/alexremn/kubectl-agentguard/pkg/kube"
+)
+
+// Severity ranks a finding, and the blast radius of a subject.
+type Severity string
+
+// The severities, in ascending order.
+const (
+	SeverityLow      Severity = "LOW"
+	SeverityMedium   Severity = "MEDIUM"
+	SeverityHigh     Severity = "HIGH"
+	SeverityCritical Severity = "CRITICAL"
+)
+
+// ParseSeverity parses low, medium, high or critical in any letter case.
+func ParseSeverity(s string) (Severity, error) {
+	severity := Severity(strings.ToUpper(s))
+	if severity.Rank() == 0 {
+		return "", fmt.Errorf("invalid severity %q: want low|medium|high|critical", s)
+	}
+	return severity, nil
+}
+
+// Rank orders severities from LOW (1) to CRITICAL (4). An unknown severity ranks 0.
+func (s Severity) Rank() int {
+	switch s {
+	case SeverityLow:
+		return 1
+	case SeverityMedium:
+		return 2
+	case SeverityHigh:
+		return 3
+	case SeverityCritical:
+		return 4
+	default:
+		return 0
+	}
+}
+
+// AtLeast reports whether s is as severe as o or more.
+func (s Severity) AtLeast(o Severity) bool { return s.Rank() >= o.Rank() }
+
+// The kinds of Subject. The IAM kinds stand for IAM roles and policies that are not linked to a ServiceAccount.
+const (
+	KindServiceAccount = "ServiceAccount"
+	KindUser           = "User"
+	KindGroup          = "Group"
+	KindIAMRole        = "IAMRole"
+	KindIAMPolicy      = "IAMPolicy"
+)
+
+// Subject is an identity that holds permissions.
+type Subject struct {
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace,omitempty"` // ServiceAccount only
+	Name      string `json:"name"`
+}
+
+// String returns "Kind/namespace/name", or "Kind/name" when Namespace is empty.
+func (s Subject) String() string {
+	return kube.ObjectRef(s).String()
+}
+
+// ErrSubjectNotFound is returned for a subject that is neither a ServiceAccount of the snapshot nor named by a binding.
+var ErrSubjectNotFound = errors.New("subject not found")
+
+// ParseSubject parses a subject given on the command line: "ns/name", "sa:ns/name", "serviceaccount:ns/name"
+// or "system:serviceaccount:ns:name" for a ServiceAccount, "user:NAME" or "group:NAME" for the others.
+// Kind prefixes are case-insensitive. A user name that denotes a ServiceAccount gives that ServiceAccount.
+func ParseSubject(s string) (Subject, error) {
+	if subject, ok := serviceAccountFromUsername(s); ok {
+		return subject, nil
+	}
+	prefix, name, hasPrefix := strings.Cut(s, ":")
+	if !hasPrefix {
+		prefix, name = "sa", s
+	}
+	switch strings.ToLower(prefix) {
+	case "sa", "serviceaccount":
+		namespace, account, _ := strings.Cut(name, "/")
+		if subject, ok := newServiceAccount(namespace, account); ok {
+			return subject, nil
+		}
+	case "user":
+		if subject, ok := serviceAccountFromUsername(name); ok {
+			return subject, nil
+		}
+		if name != "" {
+			return Subject{Kind: KindUser, Name: name}, nil
+		}
+	case "group":
+		if name != "" {
+			return Subject{Kind: KindGroup, Name: name}, nil
+		}
+	}
+	return Subject{}, fmt.Errorf("invalid subject %q: want <namespace>/<name>, sa:<namespace>/<name>, serviceaccount:<namespace>/<name>, "+
+		"system:serviceaccount:<namespace>:<name>, user:<name> or group:<name>", s)
+}
+
+// serviceAccountFromUsername returns the ServiceAccount that the API server authenticates under username,
+// "system:serviceaccount:<namespace>:<name>".
+func serviceAccountFromUsername(username string) (Subject, bool) {
+	rest, ok := strings.CutPrefix(username, "system:serviceaccount:")
+	if !ok {
+		return Subject{}, false
+	}
+	namespace, name, _ := strings.Cut(rest, ":")
+	return newServiceAccount(namespace, name)
+}
+
+// newServiceAccount rejects empty parts and the separators of the subject syntax, which no object name contains.
+func newServiceAccount(namespace, name string) (Subject, bool) {
+	if namespace == "" || name == "" || strings.ContainsAny(namespace+name, ":/") {
+		return Subject{}, false
+	}
+	return Subject{Kind: KindServiceAccount, Namespace: namespace, Name: name}, true
+}
+
+// Rule is the static description of one detection rule.
+type Rule struct {
+	ID                            string
+	Severity                      Severity
+	Title, Rationale, Remediation string
+}
+
+// Rules returns the detection rules, AG001 to AG008 in order.
+func Rules() []Rule {
+	return []Rule{
+		{
+			ID: "AG001", Severity: SeverityCritical,
+			Title: "Container injection into running pods",
+			Rationale: "Writing to pods/dynamic (Kubernetes 1.38+) or pods/ephemeralcontainers adds a container to a pod that is already running. " +
+				"A prompt-injected or buggy agent can use it to run code of its choice inside existing pods.",
+			Remediation: "Remove create, patch and update on pods/dynamic and pods/ephemeralcontainers from the role, " +
+				"including wildcard entries such as */dynamic that match them.",
+		},
+		{
+			ID: "AG002", Severity: SeverityCritical,
+			Title: "Pod exec/attach/port-forward combined with secret access or multi-namespace scope",
+			Rationale: "The subject can run commands in, attach to or open connections to running pods, and it can also read Secrets or do so in more than one namespace. " +
+				"A prompt-injected or buggy agent can use that to take credentials or to act inside workloads that are not its own.",
+			Remediation: "Remove create and get on pods/exec, pods/attach and pods/portforward. " +
+				"If the agent needs one of them, grant it through a RoleBinding in a single namespace and remove get, list and watch on secrets from the same subject.",
+		},
+		{
+			ID: "AG003", Severity: SeverityCritical,
+			Title: "Wildcard permissions or cluster-admin",
+			Rationale: "A * in verbs, resources or API groups grants everything it matches, including what is added to the cluster later, so a prompt-injected or buggy agent is not limited to what its task needs. " +
+				"cluster-admin has * in all three: full control of the cluster, or of one namespace when a RoleBinding grants it.",
+			Remediation: "Replace every * with the exact verbs, resources and API groups the agent needs, " +
+				"and replace a binding to cluster-admin with a binding to a role written that way.",
+		},
+		{
+			ID: "AG004", Severity: SeverityCritical,
+			Title: "RBAC privilege escalation or admission webhook control",
+			Rationale: "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. " +
+				"Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce.",
+			Remediation: "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. " +
+				"Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations.",
+		},
+		{
+			ID: "AG005", Severity: SeverityHigh,
+			Title: "Unscoped secret access or ServiceAccount token minting",
+			Rationale: "get, list or watch on secrets without resourceNames lets a prompt-injected or buggy agent read any Secret in the scope of the grant, not only its own. " +
+				"create on serviceaccounts/token lets it obtain tokens for other ServiceAccounts and act with their permissions.",
+			Remediation: "Grant only get on secrets, with resourceNames listing the Secrets the agent needs, and remove list and watch. " +
+				"Remove create on serviceaccounts/token.",
+		},
+		{
+			ID: "AG006", Severity: SeverityHigh,
+			Title: "Destructive access to stateful workloads or namespaces",
+			Rationale: "delete or deletecollection on StatefulSets, PersistentVolumeClaims, namespaces, CustomResourceDefinitions or database custom resources lets a prompt-injected or buggy agent remove stateful workloads and their data. " +
+				"Deleting a namespace deletes everything in it, and deleting a CustomResourceDefinition deletes every object of that kind.",
+			Remediation: "Remove delete and deletecollection on these resources from the role. " +
+				"If a task needs such a deletion, run it under a separate identity that the agent cannot use.",
+		},
+		{
+			ID: "AG007", Severity: SeverityHigh,
+			Title: "EKS IAM role can pass roles or create Pod Identity associations without session-tag conditions",
+			Rationale: "An IAM policy allows iam:PassRole or eks:CreatePodIdentityAssociation, and neither the policy nor a role trust policy ties that permission to one EKS cluster and namespace. " +
+				"A prompt-injected or buggy agent that holds the role can hand other IAM roles to AWS services or to ServiceAccounts.",
+			Remediation: "Remove the action, or for EKS Pod Identity add StringEquals conditions on aws:PrincipalTag/eks-cluster-name and aws:PrincipalTag/kubernetes-namespace to the statement, or on the same aws:RequestTag keys to the role's trust policy. " +
+				"For IRSA, whose sessions carry no session tags, restrict the :sub condition of the trust policy to ServiceAccounts in named namespaces.",
+		},
+		{
+			ID: "AG008", Severity: SeverityMedium,
+			Title: "Privileged ServiceAccount token is automounted into workloads",
+			Rationale: "The ServiceAccount has at least one finding from AG001 to AG006 and its token is mounted into the pods that run as it, so a prompt-injected or buggy agent in such a pod can use those permissions. " +
+				"Whether the workload uses the token cannot be determined statically.",
+			Remediation: "If the workload does not call the Kubernetes API, set automountServiceAccountToken: false in its pod spec. " +
+				"If it does, reduce the ServiceAccount's permissions as the other findings describe.",
+		},
+	}
+}
+
+// RuleByID returns the rule with the given ID.
+func RuleByID(id string) (Rule, bool) {
+	for _, r := range Rules() {
+		if r.ID == id {
+			return r, true
+		}
+	}
+	return Rule{}, false
+}
+
+// Evidence is one fact behind a finding. Exactly one of Role, Workload, IAM is set.
+type Evidence struct {
+	Summary string `json:"summary"` // one line, human readable, built from the fields below
+
+	// RBAC grant (AG001-AG006)
+	Binding       *kube.ObjectRef `json:"binding,omitempty"`
+	Role          *kube.ObjectRef `json:"role,omitempty"`
+	Scope         string          `json:"scope,omitempty"`         // namespace, or "*" for cluster-wide
+	Via           string          `json:"via,omitempty"`           // "Group/system:serviceaccounts" when the grant is inherited through a group; "" when direct
+	APIGroups     []string        `json:"apiGroups,omitempty"`     // literal entries of the role rule that matched ("*" stays "*")
+	Resources     []string        `json:"resources,omitempty"`     // literal entries that matched ("*/exec" stays "*/exec")
+	Verbs         []string        `json:"verbs,omitempty"`         // literal entries that matched
+	ResourceNames []string        `json:"resourceNames,omitempty"` // the rule's resourceNames, if any
+	Context       bool            `json:"context,omitempty"`       // supporting fact (AG002: the secrets grant), not the grant to remove
+
+	Workload *kube.ObjectRef `json:"workload,omitempty"` // AG008
+	IAM      *IAMEvidence    `json:"iam,omitempty"`      // AG007
+
+	Source        *kube.Source `json:"source,omitempty"`        // where the role, workload or IAM statement is defined
+	BindingSource *kube.Source `json:"bindingSource,omitempty"` // where the binding is defined
+}
+
+// IAMEvidence is the IAM statement behind an AG007 finding.
+type IAMEvidence struct {
+	Role    string   `json:"role,omitempty"`
+	Policy  string   `json:"policy"`
+	Sid     string   `json:"sid,omitempty"`
+	Actions []string `json:"actions"`
+	Missing []string `json:"missing"`
+	Trust   string   `json:"trust"`
+}
+
+// Finding is one rule that fired for one subject, with every fact that made it fire.
+type Finding struct {
+	RuleID      string     `json:"ruleId"`
+	Severity    Severity   `json:"severity"`
+	Title       string     `json:"title"`
+	Subject     Subject    `json:"subject"`
+	Message     string     `json:"message"`     // one line: what this subject can do and through what
+	Rationale   string     `json:"rationale"`   // from the Rule
+	Remediation string     `json:"remediation"` // from the Rule
+	Evidence    []Evidence `json:"evidence"`
+}
+
+// SubjectResult summarizes one audited subject.
+type SubjectResult struct {
+	Subject     Subject  `json:"subject"`
+	BlastRadius Severity `json:"blastRadius"`
+	Findings    int      `json:"findings"`
+}
+
+// Report is the result of Audit.
+type Report struct {
+	Findings []Finding       `json:"findings"` // sorted: severity desc, subject (kind order SA, User, Group, IAMRole, IAMPolicy; namespace; name), rule ID
+	Subjects []SubjectResult `json:"subjects"` // every audited subject, same subject order
+	Skipped  int             `json:"skipped"`  // subjects seen but not selected
+	Warnings []string        `json:"warnings"`
+}
+
+// Permission is one rule of one role, reached through one binding.
+type Permission struct {
+	Scope           string         `json:"scope"`
+	Binding         kube.ObjectRef `json:"binding"`
+	Role            kube.ObjectRef `json:"role"`
+	Via             string         `json:"via,omitempty"`
+	APIGroups       []string       `json:"apiGroups,omitempty"`
+	Resources       []string       `json:"resources,omitempty"`
+	ResourceNames   []string       `json:"resourceNames,omitempty"`
+	NonResourceURLs []string       `json:"nonResourceURLs,omitempty"`
+	Verbs           []string       `json:"verbs"`
+}
+
+// Target is a privileged subject that an escalation path reaches.
+type Target struct {
+	Subject     Subject  `json:"subject"`
+	BlastRadius Severity `json:"blastRadius"`
+}
+
+// EscalationPath is one way for a subject to act beyond its own permissions.
+type EscalationPath struct {
+	Kind        string         `json:"kind"`  // full-control | run-as | exec-into | mint-token | impersonate | rbac-escalate | admission-control
+	Scope       string         `json:"scope"` // namespace or "*"
+	Description string         `json:"description"`
+	Role        kube.ObjectRef `json:"role"`
+	Binding     kube.ObjectRef `json:"binding"`
+	Targets     []Target       `json:"targets,omitempty"`
+}
+
+// Explanation is the result of Explain.
+type Explanation struct {
+	Subject         Subject          `json:"subject"`
+	BlastRadius     Severity         `json:"blastRadius"`
+	Permissions     []Permission     `json:"permissions"` // one entry per rule of each role reached through each binding: this is both the binding chain and the effective set
+	EscalationPaths []EscalationPath `json:"escalationPaths"`
+	Findings        []Finding        `json:"findings"`
+	Workloads       []kube.ObjectRef `json:"workloads"`
+	Warnings        []string         `json:"warnings"`
+}
+
+// Removal is one permission that Suggest took away.
+type Removal struct {
+	RuleID        string   `json:"ruleId"`
+	Scope         string   `json:"scope"`
+	APIGroups     []string `json:"apiGroups,omitempty"`
+	Resources     []string `json:"resources,omitempty"`
+	Verbs         []string `json:"verbs,omitempty"`
+	ResourceNames []string `json:"resourceNames,omitempty"`
+	Reason        string   `json:"reason"`
+	Replacement   string   `json:"replacement,omitempty"` // what took its place, if anything
+}
+
+// Suggestion is the result of Suggest.
+type Suggestion struct {
+	Subject      Subject              `json:"subject"`
+	Roles        []rbacv1.Role        `json:"roles"`        // one per namespace that keeps namespaced permissions
+	ClusterRoles []rbacv1.ClusterRole `json:"clusterRoles"` // zero or one
+	Removed      []Removal            `json:"removed"`
+	Notes        []string             `json:"notes"`
+	Warnings     []string             `json:"warnings"`
+}

@@ -1,0 +1,53 @@
+// Package kube reads the Kubernetes objects an audit needs, from manifests or from a live cluster.
+package kube
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+)
+
+// Source is where an object was defined. Offline only; live objects have none.
+type Source struct {
+	File string `json:"file"` // slash-separated; relative to the working directory when the file is under it, else absolute; "<stdin>" for stdin
+	Line int    `json:"line"` // 1-based line of the document's first content line
+}
+
+// ObjectRef names a Kubernetes object.
+type ObjectRef struct {
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name"`
+}
+
+// String returns "Kind/namespace/name", or "Kind/name" when Namespace is empty.
+func (r ObjectRef) String() string {
+	if r.Namespace == "" {
+		return r.Kind + "/" + r.Name
+	}
+	return r.Kind + "/" + r.Namespace + "/" + r.Name
+}
+
+// Workload is a pod-running object reduced to what the audit needs.
+type Workload struct {
+	Ref            ObjectRef         // Kind is Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job or CronJob
+	ServiceAccount string            // spec.serviceAccountName, else deprecated spec.serviceAccount, else "default"
+	Automount      *bool             // pod spec automountServiceAccountToken; nil when unset
+	Labels         map[string]string // object labels overlaid with pod-template labels
+
+	// SecretNames is sorted and unique: volumes[].secret.secretName, volumes[].projected.sources[].secret.name,
+	// (init)containers[].env[].valueFrom.secretKeyRef.name, (init)containers[].envFrom[].secretRef.name.
+	SecretNames []string
+}
+
+// Snapshot is everything one audit reads, from files or from a cluster.
+type Snapshot struct {
+	Offline             bool
+	ServiceAccounts     []corev1.ServiceAccount
+	Roles               []rbacv1.Role
+	ClusterRoles        []rbacv1.ClusterRole
+	RoleBindings        []rbacv1.RoleBinding
+	ClusterRoleBindings []rbacv1.ClusterRoleBinding
+	Workloads           []Workload
+	Sources             map[ObjectRef]Source // offline only; the first definition of an object wins
+	Warnings            []string
+}

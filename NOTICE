@@ -1,0 +1,11 @@
+kubectl-agentguard
+Copyright 2026 Aleksei Remniov
+
+This product includes software developed at the Kubernetes project
+(https://github.com/kubernetes/kubernetes), licensed under the Apache License,
+Version 2.0.
+
+RBAC rule matching is ported from kubernetes/kubernetes (Apache-2.0).
+The built-in ClusterRoles used for offline audits are copied from the bootstrap
+policy test data of kubernetes/kubernetes (Apache-2.0).
+The CLI skeleton is adapted from kubernetes/sample-cli-plugin (Apache-2.0).
