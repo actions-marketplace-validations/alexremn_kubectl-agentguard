@@ -1,20 +1,51 @@
 package cmd
 
 import (
-	"errors"
-
 	"github.com/spf13/cobra"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
+
+	"github.com/alexremn/kubectl-agentguard/pkg/audit"
+	"github.com/alexremn/kubectl-agentguard/pkg/render"
 )
 
-func newExplainCmd(_ *genericclioptions.ConfigFlags, _ *globalOptions, _ genericiooptions.IOStreams) *cobra.Command {
-	return &cobra.Command{
+func newExplainCmd(cf *genericclioptions.ConfigFlags, g *globalOptions, streams genericiooptions.IOStreams) *cobra.Command {
+	input := &inputOptions{configFlags: cf}
+	var iamDir, output string
+	cmd := &cobra.Command{
 		Use:   "explain <namespace/serviceaccount>",
 		Short: "Show the effective permissions, escalation paths and blast radius of one subject",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return errors.New("explain: not implemented")
+		Long: "Show the effective permissions, escalation paths and blast radius of one subject: a ServiceAccount\n" +
+			"(<namespace>/<name>), user:<name> or group:<name>. It informs: findings do not change the exit code.",
+		Example: "  kubectl agentguard explain agents/ai-agent\n" +
+			"  kubectl agentguard explain agents/ai-agent -f manifests/ --iam-dir terraform/ -o json",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			snap, subject, err := input.loadSubject(cmd, streams.In, args[0])
+			if err != nil {
+				return err
+			}
+			iam, err := loadIAM(cmd, iamDir)
+			if err != nil {
+				return err
+			}
+			explanation, err := audit.Explain(snap, iam, subject)
+			if err != nil {
+				return err
+			}
+			switch output {
+			case "json":
+				return render.ExplainJSON(streams.Out, explanation)
+			case "yaml":
+				return render.ExplainYAML(streams.Out, explanation)
+			default:
+				printWarnings(streams.ErrOut, explanation.Warnings)
+				return render.ExplainTable(streams.Out, explanation, render.UseColor(g.noColor, streams.Out))
+			}
 		},
 	}
+	input.addFlags(cmd)
+	addIAMDirFlag(cmd, &iamDir)
+	addOutputFlag(cmd, &output, "table", "json", "yaml")
+	return cmd
 }

@@ -9,6 +9,7 @@ import (
 	"k8s.io/cli-runtime/pkg/genericiooptions"
 
 	"github.com/alexremn/kubectl-agentguard/pkg/cmd"
+	"github.com/alexremn/kubectl-agentguard/pkg/render"
 )
 
 func main() {
@@ -18,7 +19,14 @@ func main() {
 
 // run is separate (and parameterized) so os.Exit does not skip command defers
 // and so the exit code can be unit-tested with injected args/streams.
-func run(args []string, streams genericiooptions.IOStreams) int {
+func run(args []string, streams genericiooptions.IOStreams) (code int) {
+	// Left to itself, a panic exits with 2, the code for findings.
+	defer func() {
+		if v := recover(); v != nil {
+			printError(streams.ErrOut, fmt.Errorf("internal error: %v", v))
+			code = 1
+		}
+	}()
 	root := cmd.NewRootCmd(streams)
 	root.SetArgs(args)
 	return exitCode(root.Execute(), streams.ErrOut)
@@ -33,10 +41,15 @@ func exitCode(err error, errOut io.Writer) int {
 	var ee *cmd.ExitError
 	if errors.As(err, &ee) {
 		if ee.Err != nil {
-			fmt.Fprintln(errOut, "Error:", ee.Err)
+			printError(errOut, ee.Err)
 		}
 		return ee.Code
 	}
-	fmt.Fprintln(errOut, "Error:", err)
+	printError(errOut, err)
 	return 1
+}
+
+// printError sanitizes the message, because it may quote names from an untrusted manifest.
+func printError(errOut io.Writer, err error) {
+	fmt.Fprintln(errOut, "Error:", render.Sanitize(err.Error()))
 }

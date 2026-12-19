@@ -1,0 +1,30 @@
+Subject:       ServiceAccount/agents/ai-agent
+Blast radius:  CRITICAL
+
+Workloads:
+  Deployment/agents/ag008-mounts-the-token
+
+Bindings:
+  ServiceAccount/agents/ai-agent -> RoleBinding/agents/ag002-exec-into-pods -> Role/agents/ag002-exec-into-pods  (scope agents)
+  ServiceAccount/agents/ai-agent -> RoleBinding/agents/ag005-read-every-secret -> Role/agents/ag005-read-every-secret  (scope agents)
+
+Effective permissions:
+  SCOPE   API GROUPS  RESOURCES           VERBS           NAMES  ROLE
+  agents  ""          pods,pods/log       get,list,watch  -      Role/agents/ag002-exec-into-pods
+  agents  ""          pods/exec           create          -      Role/agents/ag002-exec-into-pods
+  agents  apps        deployments         get,list,watch  -      Role/agents/ag002-exec-into-pods
+  agents  ""          configmaps,secrets  get,list        -      Role/agents/ag005-read-every-secret
+
+Escalation paths:
+  exec-into: can run commands in pods in namespace agents and use their ServiceAccount tokens
+    through RoleBinding/agents/ag002-exec-into-pods -> Role/agents/ag002-exec-into-pods  (scope agents)
+    reaches ServiceAccount/agents/cleanup (HIGH)
+    reaches ServiceAccount/agents/debug-agent (CRITICAL)
+    reaches ServiceAccount/agents/gitops-bot (CRITICAL)
+    reaches ServiceAccount/agents/ops-agent (CRITICAL)
+
+Findings:
+  SEVERITY  RULE   FINDING
+  CRITICAL  AG002  can use pods/exec and read Secrets: create on pods/exec in namespace agents, through RoleBinding/agents/ag002-exec-into-pods to Role/agents/ag002-exec-into-pods
+  HIGH      AG005  can read Secrets without a name restriction: get, list on secrets in namespace agents, through RoleBinding/agents/ag005-read-every-secret to Role/agents/ag005-read-every-secret
+  MEDIUM    AG008  its token is mounted into Deployment/agents/ag008-mounts-the-token, which gives it the permissions behind AG002, AG005; whether a workload uses the token cannot be determined statically

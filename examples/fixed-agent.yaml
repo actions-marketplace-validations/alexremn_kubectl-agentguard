@@ -1,0 +1,81 @@
+# The ai-agent of vulnerable-agent.yaml with what it needs and nothing that a rule flags. The audit exits with 0:
+#
+#   kubectl agentguard audit -f examples/fixed-agent.yaml --all-subjects
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-agent
+  namespace: agents
+---
+# No exec, and get on the two Secrets that the Deployment uses instead of get and list on all of them. These are the rules
+# that `kubectl agentguard suggest agents/ai-agent -f examples/vulnerable-agent.yaml` proposes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ai-agent-least-privilege
+  namespace: agents
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  verbs: [get, list]
+- apiGroups: [""]
+  resources: [pods, pods/log]
+  verbs: [get, list, watch]
+- apiGroups: [""]
+  resources: [secrets]
+  resourceNames: [llm-api-key, vector-db-login]
+  verbs: [get]
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-agent-least-privilege
+  namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ai-agent-least-privilege
+subjects:
+- kind: ServiceAccount
+  name: ai-agent
+  namespace: agents
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-agent
+  namespace: agents
+spec:
+  selector:
+    matchLabels:
+      app: ai-agent
+  template:
+    metadata:
+      labels:
+        app: ai-agent
+    spec:
+      serviceAccountName: ai-agent
+      containers:
+      - name: agent
+        image: registry.example.com/ai-agent:1.0.0
+        env:
+        - name: LLM_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: llm-api-key
+              key: token
+        volumeMounts:
+        - name: vector-db
+          mountPath: /etc/vector-db
+      volumes:
+      - name: vector-db
+        secret:
+          secretName: vector-db-login

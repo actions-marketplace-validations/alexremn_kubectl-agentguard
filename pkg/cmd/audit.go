@@ -2,19 +2,159 @@ package cmd
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/genericiooptions"
+
+	"github.com/alexremn/kubectl-agentguard/internal/buildinfo"
+	"github.com/alexremn/kubectl-agentguard/pkg/audit"
+	"github.com/alexremn/kubectl-agentguard/pkg/kube"
+	"github.com/alexremn/kubectl-agentguard/pkg/render"
 )
 
-func newAuditCmd(_ *genericclioptions.ConfigFlags, _ *globalOptions, _ genericiooptions.IOStreams) *cobra.Command {
-	return &cobra.Command{
+const agentLabelFlag = "agent-label"
+
+type auditOptions struct {
+	inputOptions
+	global  *globalOptions
+	streams genericiooptions.IOStreams
+
+	allNamespaces bool
+	subjects      []string
+	agentLabel    string
+	allSubjects   bool
+	iamDir        string
+	failOn        string
+	strict        bool
+	output        string
+}
+
+func newAuditCmd(cf *genericclioptions.ConfigFlags, g *globalOptions, streams genericiooptions.IOStreams) *cobra.Command {
+	o := &auditOptions{inputOptions: inputOptions{configFlags: cf}, global: g, streams: streams}
+	cmd := &cobra.Command{
 		Use:   "audit",
 		Short: "Report over-scoped permissions of AI agents and other non-human identities",
-		Args:  cobra.NoArgs,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			return errors.New("audit: not implemented")
-		},
+		Long: "Report over-scoped permissions of AI agents and other non-human identities.\n\n" +
+			"Exit code: 0 without findings at or above --fail-on, 2 with such findings, 1 on an error, and 1 with --strict\n" +
+			"when there are no such findings but warnings.",
+		Example: "  kubectl agentguard audit -A\n" +
+			"  kubectl agentguard audit -n agents --all-subjects -o json\n" +
+			"  kubectl agentguard audit -f manifests/ --iam-dir terraform/ --all-subjects --fail-on high",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return o.run(cmd) },
 	}
+	o.addFlags(cmd)
+	flags := cmd.Flags()
+	flags.BoolVarP(&o.allNamespaces, "all-namespaces", "A", false, "Audit the ServiceAccounts of every namespace (wins over -n; the default with -f)")
+	flags.StringArrayVar(&o.subjects, "subject", nil, "Audit only this subject: <namespace>/<serviceaccount>, user:<name> or group:<name> (repeatable)")
+	flags.StringVar(&o.agentLabel, agentLabelFlag, "", "Audit the ServiceAccounts that match this label selector, or whose workloads do, instead of those with an AI or automation name")
+	flags.BoolVar(&o.allSubjects, "all-subjects", false, "Audit every subject, not only those with an AI or automation name")
+	cmd.MarkFlagsMutuallyExclusive("subject", agentLabelFlag, "all-subjects")
+	addIAMDirFlag(cmd, &o.iamDir)
+	flags.StringVar(&o.failOn, "fail-on", "low", "Lowest severity that makes the exit code 2: low|medium|high|critical")
+	flags.BoolVar(&o.strict, "strict", false, "Exit with 1 when there is a warning: something in the input could not be audited")
+	addOutputFlag(cmd, &o.output, "table", "json", "yaml", "sarif")
+	return cmd
+}
+
+func (o *auditOptions) run(cmd *cobra.Command) error {
+	failOn, err := audit.ParseSeverity(o.failOn)
+	if err != nil {
+		return fmt.Errorf("--fail-on: %w", err)
+	}
+	opts, err := o.selection(cmd)
+	if err != nil {
+		return err
+	}
+	live := kube.LiveOptions{Namespace: opts.Namespace}
+	if len(opts.Subjects) > 0 {
+		live = liveOptionsFor(opts.Subjects...)
+	}
+	snap, err := o.load(cmd.Context(), o.streams.In, opts.Namespace, live)
+	if err != nil {
+		return err
+	}
+	iam, err := loadIAM(cmd, o.iamDir)
+	if err != nil {
+		return err
+	}
+	report, err := audit.Audit(snap, iam, opts)
+	if err != nil {
+		return err
+	}
+	failed := slices.ContainsFunc(report.Findings, func(f audit.Finding) bool { return f.Severity.AtLeast(failOn) })
+	if err := o.print(report, failOn, failed); err != nil {
+		return err
+	}
+	return o.verdict(failed, len(report.Warnings))
+}
+
+// verdict decides the exit code. Findings win over --strict: exit code 2 says more than 1.
+func (o *auditOptions) verdict(failed bool, warnings int) error {
+	switch {
+	case failed:
+		return &ExitError{Code: 2}
+	case !o.strict || warnings == 0:
+		return nil
+	case warnings == 1:
+		return errors.New("--strict: 1 warning: the input was not fully audited")
+	default:
+		return fmt.Errorf("--strict: %d warnings: the input was not fully audited", warnings)
+	}
+}
+
+// selection turns the flags into the subjects to audit.
+func (o *auditOptions) selection(cmd *cobra.Command) (audit.Options, error) {
+	opts := audit.Options{AllSubjects: o.allSubjects}
+	for _, text := range o.subjects {
+		subject, err := audit.ParseSubject(text)
+		if err != nil {
+			return opts, fmt.Errorf("--subject: %w", err)
+		}
+		opts.Subjects = append(opts.Subjects, subject)
+	}
+	var err error
+	if cmd.Flags().Changed(agentLabelFlag) {
+		if opts.AgentSelector, err = labels.Parse(o.agentLabel); err != nil {
+			return opts, fmt.Errorf("--%s: %w", agentLabelFlag, err)
+		}
+	}
+	opts.Namespace, err = o.namespace()
+	return opts, err
+}
+
+// namespace returns the namespace to audit; "" means all of them.
+func (o *auditOptions) namespace() (string, error) {
+	switch {
+	case o.allNamespaces:
+		return "", nil
+	case o.offline():
+		return *o.configFlags.Namespace, nil // only the flag: files are audited without a look at the kubeconfig
+	default:
+		namespace, _, err := o.configFlags.ToRawKubeConfigLoader().Namespace()
+		return namespace, err
+	}
+}
+
+func (o *auditOptions) print(report *audit.Report, failOn audit.Severity, failed bool) error {
+	meta := render.AuditMeta{Mode: "live", FailOn: failOn, Failed: failed}
+	if o.offline() {
+		meta.Mode = "offline"
+	}
+	out := o.streams.Out
+	switch o.output {
+	case "json":
+		return render.AuditJSON(out, report, meta)
+	case "yaml":
+		return render.AuditYAML(out, report, meta)
+	}
+	printWarnings(o.streams.ErrOut, report.Warnings)
+	if o.output == "sarif" {
+		return render.SARIF(out, report, buildinfo.Version)
+	}
+	return render.AuditTable(out, report, render.UseColor(o.global.noColor, out))
 }

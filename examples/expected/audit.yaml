@@ -1,0 +1,518 @@
+command: audit
+failOn: LOW
+failed: true
+findings:
+- evidence:
+  - apiGroups:
+    - ""
+    binding:
+      kind: RoleBinding
+      name: ag002-exec-into-pods
+      namespace: agents
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 37
+    resources:
+    - pods/exec
+    role:
+      kind: Role
+      name: ag002-exec-into-pods
+      namespace: agents
+    scope: agents
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 21
+    summary: create on pods/exec in namespace agents, through RoleBinding/agents/ag002-exec-into-pods
+      to Role/agents/ag002-exec-into-pods
+    verbs:
+    - create
+  - apiGroups:
+    - ""
+    binding:
+      kind: RoleBinding
+      name: ag005-read-every-secret
+      namespace: agents
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 62
+    context: true
+    resources:
+    - secrets
+    role:
+      kind: Role
+      name: ag005-read-every-secret
+      namespace: agents
+    scope: agents
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 52
+    summary: get, list on secrets in namespace agents, through RoleBinding/agents/ag005-read-every-secret
+      to Role/agents/ag005-read-every-secret
+    verbs:
+    - get
+    - list
+  message: 'can use pods/exec and read Secrets: create on pods/exec in namespace agents,
+    through RoleBinding/agents/ag002-exec-into-pods to Role/agents/ag002-exec-into-pods'
+  rationale: The subject can run commands in, attach to or open connections to running
+    pods, and it can also read Secrets or do so in more than one namespace. A prompt-injected
+    or buggy agent can use that to take credentials or to act inside workloads that
+    are not its own.
+  remediation: Remove create and get on pods/exec, pods/attach and pods/portforward.
+    If the agent needs one of them, grant it through a RoleBinding in a single namespace
+    and remove get, list and watch on secrets from the same subject.
+  ruleId: AG002
+  severity: CRITICAL
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+  title: Pod exec/attach/port-forward combined with secret access or multi-namespace
+    scope
+- evidence:
+  - apiGroups:
+    - ""
+    binding:
+      kind: RoleBinding
+      name: ag001-inject-containers
+      namespace: agents
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 127
+    resources:
+    - pods/dynamic
+    - pods/ephemeralcontainers
+    role:
+      kind: Role
+      name: ag001-inject-containers
+      namespace: agents
+    scope: agents
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 117
+    summary: create, patch, update on pods/dynamic, pods/ephemeralcontainers in namespace
+      agents, through RoleBinding/agents/ag001-inject-containers to Role/agents/ag001-inject-containers
+    verbs:
+    - create
+    - patch
+    - update
+  message: 'can add containers to running pods: create, patch, update on pods/dynamic,
+    pods/ephemeralcontainers in namespace agents, through RoleBinding/agents/ag001-inject-containers
+    to Role/agents/ag001-inject-containers'
+  rationale: Writing to pods/dynamic (Kubernetes 1.38+) or pods/ephemeralcontainers
+    adds a container to a pod that is already running. A prompt-injected or buggy
+    agent can use it to run code of its choice inside existing pods.
+  remediation: Remove create, patch and update on pods/dynamic and pods/ephemeralcontainers
+    from the role, including wildcard entries such as */dynamic that match them.
+  ruleId: AG001
+  severity: CRITICAL
+  subject:
+    kind: ServiceAccount
+    name: debug-agent
+    namespace: agents
+  title: Container injection into running pods
+- evidence:
+  - apiGroups:
+    - rbac.authorization.k8s.io
+    binding:
+      kind: ClusterRoleBinding
+      name: ag004-grant-itself-anything
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 184
+    resources:
+    - clusterroles
+    - roles
+    role:
+      kind: ClusterRole
+      name: ag004-grant-itself-anything
+    scope: '*'
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 169
+    summary: bind on clusterroles, roles (API group rbac.authorization.k8s.io) cluster-wide,
+      through ClusterRoleBinding/ag004-grant-itself-anything to ClusterRole/ag004-grant-itself-anything
+    verbs:
+    - bind
+  - apiGroups:
+    - rbac.authorization.k8s.io
+    binding:
+      kind: ClusterRoleBinding
+      name: ag004-grant-itself-anything
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 184
+    resources:
+    - clusterroles
+    - roles
+    role:
+      kind: ClusterRole
+      name: ag004-grant-itself-anything
+    scope: '*'
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 169
+    summary: escalate on clusterroles, roles (API group rbac.authorization.k8s.io)
+      cluster-wide, through ClusterRoleBinding/ag004-grant-itself-anything to ClusterRole/ag004-grant-itself-anything
+    verbs:
+    - escalate
+  - apiGroups:
+    - ""
+    binding:
+      kind: ClusterRoleBinding
+      name: ag004-grant-itself-anything
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 184
+    resources:
+    - groups
+    - users
+    role:
+      kind: ClusterRole
+      name: ag004-grant-itself-anything
+    scope: '*'
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 169
+    summary: impersonate on groups, users cluster-wide, through ClusterRoleBinding/ag004-grant-itself-anything
+      to ClusterRole/ag004-grant-itself-anything
+    verbs:
+    - impersonate
+  - apiGroups:
+    - admissionregistration.k8s.io
+    binding:
+      kind: ClusterRoleBinding
+      name: ag004-grant-itself-anything
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 184
+    resources:
+    - mutatingwebhookconfigurations
+    role:
+      kind: ClusterRole
+      name: ag004-grant-itself-anything
+    scope: '*'
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 169
+    summary: patch on mutatingwebhookconfigurations (API group admissionregistration.k8s.io)
+      cluster-wide, through ClusterRoleBinding/ag004-grant-itself-anything to ClusterRole/ag004-grant-itself-anything
+    verbs:
+    - patch
+  message: 'can bypass the RBAC escalation check and impersonate other identities
+    and change admission webhooks: bind on clusterroles, roles (API group rbac.authorization.k8s.io)
+    cluster-wide, through ClusterRoleBinding/ag004-grant-itself-anything to ClusterRole/ag004-grant-itself-anything
+    (and 3 more grants)'
+  rationale: bind and escalate lift the check that stops a subject from granting permissions
+    it does not hold, and impersonate lets it act as another identity, so a prompt-injected
+    or buggy agent can go beyond its own role. Write access to admission webhook configurations
+    lets it intercept, reject or alter API requests, or switch off the checks that
+    webhooks enforce.
+  remediation: Remove the bind, escalate and impersonate verbs; let a person or a
+    deployment pipeline with its own identity create the bindings instead. Remove
+    create, update, patch, delete and deletecollection on mutatingwebhookconfigurations
+    and validatingwebhookconfigurations.
+  ruleId: AG004
+  severity: CRITICAL
+  subject:
+    kind: ServiceAccount
+    name: gitops-bot
+    namespace: agents
+  title: RBAC privilege escalation or admission webhook control
+- evidence:
+  - apiGroups:
+    - '*'
+    binding:
+      kind: ClusterRoleBinding
+      name: ag003-cluster-admin
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 148
+    resources:
+    - '*'
+    role:
+      kind: ClusterRole
+      name: cluster-admin
+    scope: '*'
+    summary: 'bound to cluster-admin: * on * (API group *) cluster-wide, through ClusterRoleBinding/ag003-cluster-admin
+      to ClusterRole/cluster-admin'
+    verbs:
+    - '*'
+  message: 'bound to cluster-admin: * on * (API group *) cluster-wide, through ClusterRoleBinding/ag003-cluster-admin
+    to ClusterRole/cluster-admin'
+  rationale: 'A * in verbs, resources or API groups grants everything it matches,
+    including what is added to the cluster later, so a prompt-injected or buggy agent
+    is not limited to what its task needs. cluster-admin has * in all three: full
+    control of the cluster, or of one namespace when a RoleBinding grants it.'
+  remediation: Replace every * with the exact verbs, resources and API groups the
+    agent needs, and replace a binding to cluster-admin with a binding to a role written
+    that way.
+  ruleId: AG003
+  severity: CRITICAL
+  subject:
+    kind: ServiceAccount
+    name: ops-agent
+    namespace: agents
+  title: Wildcard permissions or cluster-admin
+- evidence:
+  - iam:
+      actions:
+      - iam:PassRole
+      missing:
+      - eks-cluster-name
+      - kubernetes-namespace
+      policy: examples/iam/irsa-role.json#$.RoleDetailList[0].RolePolicyList[0].PolicyDocument
+      role: ag007-irsa-agent
+      sid: PassAnyRole
+      trust: irsa
+    source:
+      file: examples/iam/irsa-role.json
+      line: 1
+    summary: 'policy examples/iam/irsa-role.json#$.RoleDetailList[0].RolePolicyList[0].PolicyDocument
+      (statement PassAnyRole) allows iam:PassRole without a condition on eks-cluster-name,
+      kubernetes-namespace (role trust policy: irsa)'
+  message: 'can assume IAM role ag007-irsa-agent: policy examples/iam/irsa-role.json#$.RoleDetailList[0].RolePolicyList[0].PolicyDocument
+    (statement PassAnyRole) allows iam:PassRole without a condition on eks-cluster-name,
+    kubernetes-namespace (role trust policy: irsa)'
+  rationale: An IAM policy allows iam:PassRole or eks:CreatePodIdentityAssociation,
+    and neither the policy nor a role trust policy ties that permission to one EKS
+    cluster and namespace. A prompt-injected or buggy agent that holds the role can
+    hand other IAM roles to AWS services or to ServiceAccounts.
+  remediation: Remove the action, or for EKS Pod Identity add StringEquals conditions
+    on aws:PrincipalTag/eks-cluster-name and aws:PrincipalTag/kubernetes-namespace
+    to the statement, or on the same aws:RequestTag keys to the role's trust policy.
+    For IRSA, whose sessions carry no session tags, restrict the :sub condition of
+    the trust policy to ServiceAccounts in named namespaces.
+  ruleId: AG007
+  severity: HIGH
+  subject:
+    kind: ServiceAccount
+    name: ag007-irsa-agent
+    namespace: agents
+  title: EKS IAM role can pass roles or create Pod Identity associations without session-tag
+    conditions
+- evidence:
+  - iam:
+      actions:
+      - eks:CreatePodIdentityAssociation
+      - iam:PassRole
+      missing:
+      - eks-cluster-name
+      - kubernetes-namespace
+      policy: aws_iam_role_policy.ag007_pod_identity
+      role: ag007-pod-identity-agent
+      sid: ProvisionAgents
+      trust: pod-identity
+    source:
+      file: examples/iam/main.tf
+      line: 67
+    summary: 'policy aws_iam_role_policy.ag007_pod_identity (statement ProvisionAgents)
+      allows eks:CreatePodIdentityAssociation, iam:PassRole without a condition on
+      eks-cluster-name, kubernetes-namespace (role trust policy: pod-identity)'
+  message: 'can assume IAM role ag007-pod-identity-agent: policy aws_iam_role_policy.ag007_pod_identity
+    (statement ProvisionAgents) allows eks:CreatePodIdentityAssociation, iam:PassRole
+    without a condition on eks-cluster-name, kubernetes-namespace (role trust policy:
+    pod-identity)'
+  rationale: An IAM policy allows iam:PassRole or eks:CreatePodIdentityAssociation,
+    and neither the policy nor a role trust policy ties that permission to one EKS
+    cluster and namespace. A prompt-injected or buggy agent that holds the role can
+    hand other IAM roles to AWS services or to ServiceAccounts.
+  remediation: Remove the action, or for EKS Pod Identity add StringEquals conditions
+    on aws:PrincipalTag/eks-cluster-name and aws:PrincipalTag/kubernetes-namespace
+    to the statement, or on the same aws:RequestTag keys to the role's trust policy.
+    For IRSA, whose sessions carry no session tags, restrict the :sub condition of
+    the trust policy to ServiceAccounts in named namespaces.
+  ruleId: AG007
+  severity: HIGH
+  subject:
+    kind: ServiceAccount
+    name: ag007-pod-identity-agent
+    namespace: agents
+  title: EKS IAM role can pass roles or create Pod Identity associations without session-tag
+    conditions
+- evidence:
+  - apiGroups:
+    - ""
+    binding:
+      kind: RoleBinding
+      name: ag005-read-every-secret
+      namespace: agents
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 62
+    resources:
+    - secrets
+    role:
+      kind: Role
+      name: ag005-read-every-secret
+      namespace: agents
+    scope: agents
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 52
+    summary: get, list on secrets in namespace agents, through RoleBinding/agents/ag005-read-every-secret
+      to Role/agents/ag005-read-every-secret
+    verbs:
+    - get
+    - list
+  message: 'can read Secrets without a name restriction: get, list on secrets in namespace
+    agents, through RoleBinding/agents/ag005-read-every-secret to Role/agents/ag005-read-every-secret'
+  rationale: get, list or watch on secrets without resourceNames lets a prompt-injected
+    or buggy agent read any Secret in the scope of the grant, not only its own. create
+    on serviceaccounts/token lets it obtain tokens for other ServiceAccounts and act
+    with their permissions.
+  remediation: Grant only get on secrets, with resourceNames listing the Secrets the
+    agent needs, and remove list and watch. Remove create on serviceaccounts/token.
+  ruleId: AG005
+  severity: HIGH
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+  title: Unscoped secret access or ServiceAccount token minting
+- evidence:
+  - apiGroups:
+    - ""
+    binding:
+      kind: RoleBinding
+      name: ag006-delete-databases
+      namespace: agents
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 217
+    resources:
+    - persistentvolumeclaims
+    role:
+      kind: Role
+      name: ag006-delete-databases
+      namespace: agents
+    scope: agents
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 204
+    summary: delete, deletecollection on persistentvolumeclaims in namespace agents,
+      through RoleBinding/agents/ag006-delete-databases to Role/agents/ag006-delete-databases
+    verbs:
+    - delete
+    - deletecollection
+  - apiGroups:
+    - apps
+    binding:
+      kind: RoleBinding
+      name: ag006-delete-databases
+      namespace: agents
+    bindingSource:
+      file: examples/vulnerable-agent.yaml
+      line: 217
+    resources:
+    - statefulsets
+    role:
+      kind: Role
+      name: ag006-delete-databases
+      namespace: agents
+    scope: agents
+    source:
+      file: examples/vulnerable-agent.yaml
+      line: 204
+    summary: delete on statefulsets (API group apps) in namespace agents, through
+      RoleBinding/agents/ag006-delete-databases to Role/agents/ag006-delete-databases
+    verbs:
+    - delete
+  message: 'can delete persistentvolumeclaims, statefulsets: delete, deletecollection
+    on persistentvolumeclaims in namespace agents, through RoleBinding/agents/ag006-delete-databases
+    to Role/agents/ag006-delete-databases (and 1 more grant)'
+  rationale: delete or deletecollection on StatefulSets, PersistentVolumeClaims, namespaces,
+    CustomResourceDefinitions or database custom resources lets a prompt-injected
+    or buggy agent remove stateful workloads and their data. Deleting a namespace
+    deletes everything in it, and deleting a CustomResourceDefinition deletes every
+    object of that kind.
+  remediation: Remove delete and deletecollection on these resources from the role.
+    If a task needs such a deletion, run it under a separate identity that the agent
+    cannot use.
+  ruleId: AG006
+  severity: HIGH
+  subject:
+    kind: ServiceAccount
+    name: cleanup
+    namespace: agents
+  title: Destructive access to stateful workloads or namespaces
+- evidence:
+  - source:
+      file: examples/vulnerable-agent.yaml
+      line: 77
+    summary: Deployment/agents/ag008-mounts-the-token runs as ServiceAccount/agents/ai-agent
+      and automounts its token
+    workload:
+      kind: Deployment
+      name: ag008-mounts-the-token
+      namespace: agents
+  message: its token is mounted into Deployment/agents/ag008-mounts-the-token, which
+    gives it the permissions behind AG002, AG005; whether a workload uses the token
+    cannot be determined statically
+  rationale: The ServiceAccount has at least one finding from AG001 to AG006 and its
+    token is mounted into the pods that run as it, so a prompt-injected or buggy agent
+    in such a pod can use those permissions. Whether the workload uses the token cannot
+    be determined statically.
+  remediation: 'If the workload does not call the Kubernetes API, set automountServiceAccountToken:
+    false in its pod spec. If it does, reduce the ServiceAccount''s permissions as
+    the other findings describe.'
+  ruleId: AG008
+  severity: MEDIUM
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+  title: Privileged ServiceAccount token is automounted into workloads
+mode: offline
+schemaVersion: v1
+subjects:
+- blastRadius: HIGH
+  findings: 1
+  subject:
+    kind: ServiceAccount
+    name: ag007-irsa-agent
+    namespace: agents
+- blastRadius: HIGH
+  findings: 1
+  subject:
+    kind: ServiceAccount
+    name: ag007-pod-identity-agent
+    namespace: agents
+- blastRadius: CRITICAL
+  findings: 3
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+- blastRadius: HIGH
+  findings: 1
+  subject:
+    kind: ServiceAccount
+    name: cleanup
+    namespace: agents
+- blastRadius: CRITICAL
+  findings: 1
+  subject:
+    kind: ServiceAccount
+    name: debug-agent
+    namespace: agents
+- blastRadius: CRITICAL
+  findings: 1
+  subject:
+    kind: ServiceAccount
+    name: gitops-bot
+    namespace: agents
+- blastRadius: CRITICAL
+  findings: 1
+  subject:
+    kind: ServiceAccount
+    name: ops-agent
+    namespace: agents
+summary:
+  findings:
+    critical: 4
+    high: 4
+    low: 0
+    medium: 1
+  skipped: 0
+  subjects: 7
+warnings: []

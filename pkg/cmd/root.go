@@ -28,6 +28,8 @@ func NewRootCmd(streams genericiooptions.IOStreams) *cobra.Command {
 		Version:       buildinfo.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		// The error line is sanitized, and the line breaks of a suggestion would come out as question marks.
+		DisableSuggestions: true,
 	}
 	// Route cobra's own output (version, help) through the injected streams so
 	// every command honors the same IOStreams the subcommands write to.

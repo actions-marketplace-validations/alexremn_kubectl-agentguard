@@ -1,0 +1,246 @@
+# What not to give an AI agent. Each role, ServiceAccount or workload that demonstrates a rule carries the rule's ID in
+# its name, and the comment above it says why the rule fires.
+#
+#   kubectl agentguard audit -f examples/vulnerable-agent.yaml --iam-dir examples/iam --all-subjects
+#
+# Do not use these objects in a cluster that matters.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+---
+# The agent most of this file is about.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-agent
+  namespace: agents
+---
+# AG002: together with the Secret access of the next role, the agent can run commands in every pod of the namespace.
+# The other rules are harmless; `suggest` keeps them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ag002-exec-into-pods
+  namespace: agents
+rules:
+- apiGroups: [""]
+  resources: [pods/exec]
+  verbs: [create]
+- apiGroups: [""]
+  resources: [pods, pods/log]
+  verbs: [get, list, watch]
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ag002-exec-into-pods
+  namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ag002-exec-into-pods
+subjects:
+- kind: ServiceAccount
+  name: ai-agent
+  namespace: agents
+---
+# AG005: without resourceNames the agent reads every Secret of the namespace, not only its own two.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ag005-read-every-secret
+  namespace: agents
+rules:
+- apiGroups: [""]
+  resources: [secrets, configmaps]
+  verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ag005-read-every-secret
+  namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ag005-read-every-secret
+subjects:
+- kind: ServiceAccount
+  name: ai-agent
+  namespace: agents
+---
+# AG008: nothing here disables automountServiceAccountToken, so the pods hold the token with all of the above.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ag008-mounts-the-token
+  namespace: agents
+spec:
+  selector:
+    matchLabels:
+      app: ai-agent
+  template:
+    metadata:
+      labels:
+        app: ai-agent
+    spec:
+      serviceAccountName: ai-agent
+      containers:
+      - name: agent
+        image: registry.example.com/ai-agent:1.0.0
+        env:
+        - name: LLM_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: llm-api-key
+              key: token
+        volumeMounts:
+        - name: vector-db
+          mountPath: /etc/vector-db
+      volumes:
+      - name: vector-db
+        secret:
+          secretName: vector-db-login
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: debug-agent
+  namespace: agents
+---
+# AG001: the agent can add a container of its choice to any running pod of the namespace.
+# pods/dynamic needs Kubernetes 1.38 with the DynamicContainers feature gate; pods/ephemeralcontainers works everywhere.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ag001-inject-containers
+  namespace: agents
+rules:
+- apiGroups: [""]
+  resources: [pods/dynamic, pods/ephemeralcontainers]
+  verbs: [create, patch, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ag001-inject-containers
+  namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ag001-inject-containers
+subjects:
+- kind: ServiceAccount
+  name: debug-agent
+  namespace: agents
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ops-agent
+  namespace: agents
+---
+# AG003: cluster-admin is * on * in every API group and every namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ag003-cluster-admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+- kind: ServiceAccount
+  name: ops-agent
+  namespace: agents
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gitops-bot
+  namespace: agents
+---
+# AG004: bind and escalate let the bot give itself any permission, impersonate lets it act as any user, and whoever
+# edits the webhooks sees and changes every API request.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ag004-grant-itself-anything
+rules:
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [roles, clusterroles]
+  verbs: [get, list, bind, escalate]
+- apiGroups: [""]
+  resources: [users, groups]
+  verbs: [impersonate]
+- apiGroups: [admissionregistration.k8s.io]
+  resources: [mutatingwebhookconfigurations]
+  verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ag004-grant-itself-anything
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ag004-grant-itself-anything
+subjects:
+- kind: ServiceAccount
+  name: gitops-bot
+  namespace: agents
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cleanup
+  namespace: agents
+---
+# AG006: one wrong answer of the model deletes the databases and their volumes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ag006-delete-databases
+  namespace: agents
+rules:
+- apiGroups: [apps]
+  resources: [statefulsets]
+  verbs: [get, list, delete]
+- apiGroups: [""]
+  resources: [persistentvolumeclaims]
+  verbs: [get, list, delete, deletecollection]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ag006-delete-databases
+  namespace: agents
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ag006-delete-databases
+subjects:
+- kind: ServiceAccount
+  name: cleanup
+  namespace: agents
+---
+# AG007, through IRSA: the annotation binds the account to a role in iam/irsa-role.json, whose trust policy accepts
+# every namespace and whose policy passes any IAM role to any AWS service.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ag007-irsa-agent
+  namespace: agents
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/ag007-irsa-agent
+---
+# AG007, through EKS Pod Identity: iam/main.tf associates the account with a role that may create further associations.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ag007-pod-identity-agent
+  namespace: agents
