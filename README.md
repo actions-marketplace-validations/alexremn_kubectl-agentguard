@@ -31,7 +31,7 @@ brew install alexremn/tap/kubectl-agentguard
 # krew, once the plugin is accepted into krew-index
 kubectl krew install agentguard
 
-# Go 1.26 or later; a binary built this way reports its version as "dev"
+# Go 1.27 or later; a binary built this way reports its version as "dev"
 go install github.com/alexremn/kubectl-agentguard/cmd/kubectl-agentguard@latest
 ```
 

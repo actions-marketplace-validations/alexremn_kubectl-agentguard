@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: { go-version: '1.26', check-latest: true }
+        with: { go-version: '1.27', check-latest: true }
       - run: go build ./...
       - run: make vet NATIVE=1
       # Every unit test with the race detector; fails below the coverage floor.
@@ -39,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: { go-version: '1.26', check-latest: true }
+        with: { go-version: '1.27', check-latest: true }
       - run: make test-integration NATIVE=1
         env: { ENVTEST_K8S: '${{ matrix.k8s }}' }
   lint:
@@ -50,7 +50,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: { go-version: '1.26' }
+        with: { go-version: '1.27' }
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with: { version: v2.15.0, args: --build-tags integration }
   # shellcheck and actionlint, in the containers the Makefile pins: the runner has no actionlint.
@@ -71,7 +71,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: { go-version: '1.26', check-latest: true }
+        with: { go-version: '1.27', check-latest: true }
       - run: make tidy-check NATIVE=1
       - run: make vuln NATIVE=1
   # The release path without signing and publishing, so that breakage shows up before a tag is pushed.
@@ -94,7 +94,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with: { go-version: '1.26', check-latest: true }
+        with: { go-version: '1.27', check-latest: true }
       - run: make build NATIVE=1
       - name: The fixed example passes, without a warning
         id: fixed

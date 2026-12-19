@@ -22,7 +22,7 @@ func newWorkload(obj metav1.Object) Workload {
 	maps.Copy(labels, template.Labels)
 	return Workload{
 		Ref:            ObjectRef{Kind: kind, Namespace: obj.GetNamespace(), Name: obj.GetName()},
-		ServiceAccount: cmp.Or(template.Spec.ServiceAccountName, template.Spec.DeprecatedServiceAccount, "default"),
+		ServiceAccount: cmp.Or(template.Spec.ServiceAccountName, template.Spec.DeprecatedServiceAccount, "default"), //nolint:staticcheck // manifests may still use it
 		Automount:      mountsToken(&template.Spec),
 		ProjectsToken:  slices.ContainsFunc(template.Spec.Volumes, func(v corev1.Volume) bool { return hasToken(&v) }),
 		Labels:         labels,

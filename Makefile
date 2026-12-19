@@ -4,7 +4,7 @@
 MODULE := github.com/alexremn/kubectl-agentguard
 BINARY := kubectl-agentguard
 
-GO_IMAGE         ?= golang:1.26.12
+GO_IMAGE         ?= golang:1.27.5
 LINT_IMAGE       ?= golangci/golangci-lint:v2.15.0
 SHELLCHECK_IMAGE ?= koalaman/shellcheck:v0.11.0
 ACTIONLINT_IMAGE ?= rhysd/actionlint:1.7.12
