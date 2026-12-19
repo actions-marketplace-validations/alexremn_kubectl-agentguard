@@ -16,7 +16,7 @@ What it is not:
 - It does not block or change anything. `suggest` prints a proposal; you decide whether to apply it.
 - It does not find every dangerous permission. Read [Limits](#limits) before you rely on a clean result.
 
-Status: nothing is released yet and the repository is private. The GitHub workflows, the release and the upload to GitHub code scanning have not yet run on GitHub.
+Status: nothing is released yet and the repository is private. CI runs on GitHub. The release and the upload to GitHub code scanning have not run yet.
 
 ## Install
 
@@ -318,7 +318,7 @@ A gate should use `--all-subjects`. With the heuristic, a pull request passes by
 
 ## GitHub Action
 
-The Action audits the manifests of a checkout, writes SARIF and fails the job on findings. It has not yet run on GitHub. Its script is tested locally, with a stub in place of the release download.
+The Action audits the manifests of a checkout, writes SARIF and fails the job on findings. CI runs it on GitHub with a binary built from the checkout. The download of a release is tested only with a stub, because there is no release yet.
 
 ```yaml
 name: agentguard
