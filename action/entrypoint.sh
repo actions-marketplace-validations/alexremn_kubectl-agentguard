@@ -5,7 +5,8 @@
 # code of the audit: 0 clean, 2 findings at or above fail-on, 1 error.
 #
 # Environment: the AGENTGUARD_* variables and GH_TOKEN from action.yml, and
-# the runner's RUNNER_OS, RUNNER_ARCH, RUNNER_TEMP and GITHUB_OUTPUT.
+# the runner's RUNNER_OS, RUNNER_ARCH, RUNNER_TEMP, GITHUB_WORKSPACE and
+# GITHUB_OUTPUT.
 # Runs on the bash 3.2 of macOS runners too.
 
 set -euo pipefail
@@ -62,9 +63,49 @@ parse_inputs() {
   esac
 
   # A line break would add an output of its own to $GITHUB_OUTPUT.
-  sarif_file="$AGENTGUARD_SARIF_FILE"
-  [[ -n "$sarif_file" && "$sarif_file" != *[$'\n\r']* ]] || fail "input sarif-file must be a path on one line"
-  [[ ! -d "$sarif_file" ]] || fail "input sarif-file '$sarif_file' is a directory"
+  [[ -n "$AGENTGUARD_SARIF_FILE" && "$AGENTGUARD_SARIF_FILE" != *[$'\n\r']* ]] ||
+    fail "input sarif-file must be a path on one line"
+  resolve_sarif_file
+}
+
+# physical sets dir to the directory $1 with every link resolved. The "." at
+# the end keeps line breaks in a name, which $(...) drops from the end. bash
+# keeps a "//" at the start of a path, which is "/" on Linux and macOS.
+physical() {
+  dir="$(cd -P -- "$1" 2>/dev/null && pwd -P && echo .)" || return 1
+  dir="${dir%$'\n'.}"
+  [[ "$dir" != //* ]] || dir="${dir#/}"
+}
+
+# resolve_sarif_file sets sarif_path, where the result is written: the input
+# with the links in its directory resolved.
+#
+# The rule: when any directory on the way to the file, resolved, is the
+# workspace or lies below it, the directory of the file must be in the
+# workspace too. The links a pull request commits are all in the workspace, so
+# a path has to enter it to go through one, however the path is spelled. A path
+# that never enters it is the choice of the workflow's author.
+resolve_sarif_file() {
+  local given="$AGENTGUARD_SARIF_FILE" path ancestor workspace parent dir
+  path="$given"
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  physical "$GITHUB_WORKSPACE" || fail "the workspace '$GITHUB_WORKSPACE' is not a directory"
+  workspace="$dir"
+  physical "${path%/*}/" || fail "input sarif-file: the directory of '$given' does not exist"
+  parent="$dir"
+
+  ancestor="${path%/*}"
+  while [[ -n "$ancestor" ]]; do
+    physical "$ancestor" || fail "input sarif-file: could not resolve '$ancestor', a directory of '$given'"
+    if [[ "$dir/" == "$workspace"/* ]]; then
+      [[ "$parent/" == "$workspace"/* ]] || fail "input sarif-file '$given' leaves the workspace"
+      break
+    fi
+    ancestor="${ancestor%/*}"
+  done
+
+  sarif_path="$parent/${path##*/}"
+  [[ ! -d "$sarif_path" ]] || fail "input sarif-file '$given' is a directory"
 }
 
 # use_given_binary takes a relative path from the workspace and never looks
@@ -171,8 +212,10 @@ audit_failed() {
 
 parse_inputs
 # A file that is already there is not this run's result, whatever happens
-# next, and a link in the checkout must not redirect the write below.
-rm -f -- "$sarif_file" || fail "could not replace '$sarif_file'"
+# next. The directory of sarif_path is resolved and checked, and a link at
+# sarif_path itself is removed here, not followed, so no link in the checkout
+# redirects this or the write below.
+rm -f -- "$sarif_path" || fail "could not replace '$AGENTGUARD_SARIF_FILE'"
 work="$(mktemp -d "$RUNNER_TEMP/agentguard.XXXXXX")"
 if [[ -n "$AGENTGUARD_BINARY" ]]; then
   use_given_binary
@@ -191,9 +234,9 @@ without_commands "$bin" "${args[@]}" -o table || table=$?
 [[ "$table" == "$sarif" ]] ||
   audit_failed "the two runs of the audit disagree (exit codes: sarif $sarif, table $table)"
 
-mv -f -- "$work/result.sarif" "$sarif_file" || audit_failed "could not write '$sarif_file'"
+mv -f -- "$work/result.sarif" "$sarif_path" || audit_failed "could not write '$AGENTGUARD_SARIF_FILE'"
 {
   echo "exit-code=$sarif"
-  echo "sarif-file=$sarif_file"
+  echo "sarif-file=$AGENTGUARD_SARIF_FILE"
 } >>"$GITHUB_OUTPUT"
 exit "$sarif"

@@ -159,6 +159,7 @@ func (s *sandbox) run(t *testing.T, inputs map[string]string) result {
 		"STUB_DIR=" + s.stubDir,
 		"RUNNER_TEMP=" + s.runnerTemp,
 		"GITHUB_ACTION_PATH=" + actionDir,
+		"GITHUB_WORKSPACE=" + s.workspace,
 		"GITHUB_OUTPUT=" + output,
 	}
 	for name, value := range s.env {

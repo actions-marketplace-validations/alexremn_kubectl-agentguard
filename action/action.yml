@@ -30,7 +30,7 @@ inputs:
     required: false
     default: ''
   sarif-file:
-    description: Where to write the SARIF result, relative to the workspace. An existing file is replaced.
+    description: Where to write the SARIF result, relative to the workspace. The directory must exist and may not be a link out of the workspace. An existing file is replaced.
     required: false
     default: agentguard.sarif
   version:
