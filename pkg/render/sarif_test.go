@@ -214,15 +214,111 @@ func TestSARIF_WritesPathsAsURIs(t *testing.T) {
 	}
 }
 
-func TestSARIF_FingerprintDependsOnlyOnRuleAndSubject(t *testing.T) {
-	// sha256 of "AG003|ServiceAccount/agents/ai-agent"
-	const want = "c42deb3a143d95e3a0ab88f723cc83d24c6bff4880c178d5ddf6ce841f59f76c"
-	moved := adminFinding()
-	moved.Message, moved.Evidence = "other text", nil
-	for _, f := range []audit.Finding{adminFinding(), moved} {
-		got := sarif(t, &audit.Report{Findings: []audit.Finding{f}}).Runs[0].Results[0].PartialFingerprints
-		if !reflect.DeepEqual(got, map[string]string{"agentguard/v1": want}) {
-			t.Errorf("fingerprints %v, want %s", got, want)
+func fingerprint(t *testing.T, f audit.Finding) string {
+	t.Helper()
+	got := sarif(t, &audit.Report{Findings: []audit.Finding{f}}).Runs[0].Results[0].PartialFingerprints
+	value := got["agentguard/v2"]
+	if value == "" || len(got) != 2 || got["primaryLocationLineHash"] != value+":1" {
+		t.Fatalf("want the same hash under agentguard/v2 and, for GitHub, primaryLocationLineHash, got %v", got)
+	}
+	return value
+}
+
+func TestSARIF_FingerprintsAFindingWithoutAPhysicalLocationToo(t *testing.T) {
+	if live, offline := liveReport().Findings[0], offlineReport().Findings[0]; fingerprint(t, live) != fingerprint(t, offline) {
+		t.Error("want the fingerprint of a live finding to be that of the same finding in a file")
+	}
+}
+
+func secretFinding() audit.Finding {
+	return finding("AG005", agent, "can read Secrets",
+		audit.Evidence{
+			Binding: &agentRB, Role: &agentRole, Scope: "agents", APIGroups: []string{""}, Resources: []string{"secrets"},
+			Verbs: []string{"get", "list"}, ResourceNames: []string{"a", "b"},
+			Source: source("rbac.yaml", 1), BindingSource: source("rbac.yaml", 9),
+		},
+		audit.Evidence{Workload: &agentDep, Source: source("deploy.yaml", 1)})
+}
+
+func iamFileFinding(file string) audit.Finding {
+	f := iamFinding()
+	f.Evidence[0].IAM.Policy = file + "#$.RoleDetailList[0].RolePolicyList[0].PolicyDocument"
+	f.Evidence[0].Source = source(file, 1)
+	return f
+}
+
+func TestSARIF_FingerprintSurvivesWhatDoesNotChangeTheGrant(t *testing.T) {
+	want := fingerprint(t, secretFinding())
+	for name, change := range map[string]func(f *audit.Finding){
+		"moved to other files and lines": func(f *audit.Finding) {
+			f.Evidence[0].Source, f.Evidence[0].BindingSource = source("other/rbac.yaml", 70), nil
+		},
+		"reworded": func(f *audit.Finding) { f.Message, f.Title, f.Evidence[0].Summary = "x", "y", "z" },
+		"reordered evidence": func(f *audit.Finding) {
+			f.Evidence[0], f.Evidence[1] = f.Evidence[1], f.Evidence[0]
+		},
+		"reordered lists": func(f *audit.Finding) {
+			f.Evidence[0].Verbs, f.Evidence[0].ResourceNames = []string{"list", "get"}, []string{"b", "a"}
+		},
+		"a supporting fact more": func(f *audit.Finding) {
+			f.Evidence = append(f.Evidence, audit.Evidence{Context: true, Scope: "*"})
+		},
+	} {
+		f := secretFinding()
+		change(&f)
+		if got := fingerprint(t, f); got != want {
+			t.Errorf("%s: want the fingerprint unchanged", name)
 		}
+	}
+	if fingerprint(t, iamFileFinding("iam/a.json")) != fingerprint(t, iamFileFinding("moved/b.json")) {
+		t.Error("JSON policy of a role moved to another file: want the fingerprint unchanged")
+	}
+}
+
+func TestSARIF_FingerprintChangesWithTheGrant(t *testing.T) {
+	seen := map[string]string{fingerprint(t, secretFinding()): "the original", fingerprint(t, iamFinding()): "the IAM original"}
+	check := func(name string, f audit.Finding) {
+		got := fingerprint(t, f)
+		if other, ok := seen[got]; ok {
+			t.Errorf("%s: same fingerprint as %s", name, other)
+		}
+		seen[got] = name
+	}
+	for name, change := range map[string]func(f *audit.Finding, e *audit.Evidence){
+		"other rule":          func(f *audit.Finding, _ *audit.Evidence) { f.RuleID = "AG006" },
+		"other subject":       func(f *audit.Finding, _ *audit.Evidence) { f.Subject.Name = "other" },
+		"wider scope":         func(_ *audit.Finding, e *audit.Evidence) { e.Scope = "*" },
+		"other binding":       func(_ *audit.Finding, e *audit.Evidence) { e.Binding = &adminCRB },
+		"other role":          func(_ *audit.Finding, e *audit.Evidence) { e.Role = &adminRole },
+		"extra API group":     func(_ *audit.Finding, e *audit.Evidence) { e.APIGroups = []string{"", "*"} },
+		"extra resource":      func(_ *audit.Finding, e *audit.Evidence) { e.Resources = []string{"secrets", "serviceaccounts/token"} },
+		"extra verb":          func(_ *audit.Finding, e *audit.Evidence) { e.Verbs = []string{"get", "list", "watch"} },
+		"extra resource name": func(_ *audit.Finding, e *audit.Evidence) { e.ResourceNames = []string{"a", "b", "c"} },
+		"no resource names":   func(_ *audit.Finding, e *audit.Evidence) { e.ResourceNames = nil },
+		"names joined by NUL": func(_ *audit.Finding, e *audit.Evidence) { e.ResourceNames = []string{"a\x00b"} },
+		"names in other lists": func(_ *audit.Finding, e *audit.Evidence) {
+			e.Verbs, e.ResourceNames = []string{"get", "list", "a", "b"}, nil
+		},
+		"another workload": func(f *audit.Finding, _ *audit.Evidence) {
+			f.Evidence = append(f.Evidence, audit.Evidence{Workload: &kube.ObjectRef{Kind: "Pod", Namespace: "agents", Name: "x"}})
+		},
+		"other workload": func(f *audit.Finding, _ *audit.Evidence) {
+			f.Evidence[1].Workload = &kube.ObjectRef{Kind: "CronJob", Namespace: "agents", Name: "ai-agent"}
+		},
+	} {
+		f := secretFinding()
+		change(&f, &f.Evidence[0])
+		check(name, f)
+	}
+	for name, change := range map[string]func(e *audit.IAMEvidence){
+		"IAM role":         func(e *audit.IAMEvidence) { e.Role = "other" },
+		"IAM policy":       func(e *audit.IAMEvidence) { e.Policy = "aws_iam_policy.other" },
+		"IAM sid":          func(e *audit.IAMEvidence) { e.Sid = "Other" },
+		"IAM action":       func(e *audit.IAMEvidence) { e.Actions = []string{"eks:CreatePodIdentityAssociation", "iam:PassRole"} },
+		"IAM missing tags": func(e *audit.IAMEvidence) { e.Missing = []string{"eks-cluster-name"} },
+	} {
+		f := iamFinding()
+		change(f.Evidence[0].IAM)
+		check(name, f)
 	}
 }

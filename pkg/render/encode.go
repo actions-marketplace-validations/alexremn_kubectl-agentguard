@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"unicode/utf16"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -159,7 +160,7 @@ func writeJSON(w io.Writer, v any) error {
 	if err := enc.Encode(v); err != nil {
 		return err
 	}
-	_, err := w.Write(escapeJSON(out.Bytes()))
+	_, err := w.Write(escapeJSON(out.Bytes(), isUnsafe))
 	return err
 }
 
@@ -173,26 +174,29 @@ func writeYAML(w io.Writer, v any) error {
 }
 
 // marshalYAML goes through the JSON tags, so the keys are those of the JSON output. It is yaml.Marshal, which
-// reads that JSON back as YAML, with escapeJSON in between: unescaped, YAML rejects some characters and turns
-// U+0085 into a space, so one odd name in a manifest would fail the output.
+// reads that JSON back as YAML, with an escape step in between: unescaped, YAML rejects some characters and
+// turns U+0085 into a space, so one odd name in a manifest would fail the output.
 func marshalYAML(v any) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
-	return yaml.JSONToYAML(escapeJSON(raw))
+	return yaml.JSONToYAML(escapeJSON(raw, func(r rune) bool {
+		return r >= 0x7F && r <= 0x9F || r == '\uFFFE' || r == '\uFFFF'
+	}))
 }
 
-// escapeJSON writes the characters that could drive a terminal, and U+FFFE and U+FFFF, which YAML does not
-// allow, as \uXXXX. The value stays the same: such characters occur only inside the strings of encoded JSON,
-// where the encoder itself has escaped those below U+0020.
-func escapeJSON(encoded []byte) []byte {
+// escapeJSON writes the characters beyond ASCII that match, and U+007F, as \uXXXX. The value stays the same:
+// such characters occur only inside the strings of encoded JSON.
+func escapeJSON(encoded []byte, match func(rune) bool) []byte {
 	var out bytes.Buffer
 	for _, r := range string(encoded) {
-		if r > '~' && isUnsafe(r) || r == '\uFFFE' || r == '\uFFFF' {
-			fmt.Fprintf(&out, `\u%04x`, r)
-		} else {
+		if r <= '~' || !match(r) {
 			out.WriteRune(r)
+			continue
+		}
+		for _, unit := range utf16.AppendRune(nil, r) {
+			fmt.Fprintf(&out, `\u%04x`, unit)
 		}
 	}
 	return out.Bytes()

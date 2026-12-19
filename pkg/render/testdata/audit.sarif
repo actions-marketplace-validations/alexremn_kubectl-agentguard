@@ -88,7 +88,7 @@
                 "text": "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce."
               },
               "help": {
-                "text": "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations."
+                "text": "Remove the bind, escalate and impersonate verbs; let a person or a deployment pipeline with its own identity create the bindings instead. Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations."
               },
               "defaultConfiguration": {
                 "level": "error"
@@ -248,7 +248,8 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v1": "2ce53886273df12454ad7d42c435d4edad397591cf153ba38893600095948b78"
+            "agentguard/v2": "055637d71c7e700feec5cb5c098728981a1bfd8e6e444c593c146408b58d9fdc",
+            "primaryLocationLineHash": "055637d71c7e700feec5cb5c098728981a1bfd8e6e444c593c146408b58d9fdc:1"
           },
           "properties": {
             "severity": "CRITICAL",
@@ -282,7 +283,8 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v1": "c42deb3a143d95e3a0ab88f723cc83d24c6bff4880c178d5ddf6ce841f59f76c"
+            "agentguard/v2": "555d861a9be2536843cd5e7acd46c2aa6efd2ca91a3b8cca0b110214ac8d692e",
+            "primaryLocationLineHash": "555d861a9be2536843cd5e7acd46c2aa6efd2ca91a3b8cca0b110214ac8d692e:1"
           },
           "properties": {
             "severity": "CRITICAL",
@@ -315,7 +317,8 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v1": "31906b3173573a3be96aa3e61ab55dbe46780ba205a4c272e7e49912578e28d6"
+            "agentguard/v2": "668973788a0d6af3fb20c770e15d966d591c6715deb791e7e7cfed6319e6b3e5",
+            "primaryLocationLineHash": "668973788a0d6af3fb20c770e15d966d591c6715deb791e7e7cfed6319e6b3e5:1"
           },
           "properties": {
             "severity": "HIGH",
@@ -349,7 +352,8 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v1": "ff8c9f0e5461ca04b0fd027742c7aa2afb8b75c2628b5f9097bb1f0786c635a7"
+            "agentguard/v2": "6d4a2b16cbce381a00090164d297d073b43062063a3983d0ec268099e68b2c18",
+            "primaryLocationLineHash": "6d4a2b16cbce381a00090164d297d073b43062063a3983d0ec268099e68b2c18:1"
           },
           "properties": {
             "severity": "MEDIUM",

@@ -1,8 +1,6 @@
 package render
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"io"
 	"net/url"
 	"path/filepath"
@@ -138,6 +136,7 @@ func SARIF(w io.Writer, r *audit.Report, version string) error {
 
 func newSARIFResult(f *audit.Finding, ruleIndex int) sarifResult {
 	subject := f.Subject.String()
+	hash := fingerprint(f)
 	level, _ := sarifSeverity(f.Severity)
 	primary, related := sarifSources(f.Evidence)
 	location := sarifLocation{LogicalLocations: []sarifLogicalLocation{{FullyQualifiedName: subject, Kind: "resource"}}}
@@ -148,13 +147,12 @@ func newSARIFResult(f *audit.Finding, ruleIndex int) sarifResult {
 	for _, source := range related {
 		relatedLocations = append(relatedLocations, sarifLocation{PhysicalLocation: newPhysicalLocation(source)})
 	}
-	fingerprint := sha256.Sum256([]byte(f.RuleID + "|" + subject))
 	return sarifResult{
 		RuleID: f.RuleID, RuleIndex: ruleIndex, Level: level,
 		Message:             sarifText{subject + ": " + f.Message},
 		Locations:           []sarifLocation{location},
 		RelatedLocations:    relatedLocations,
-		PartialFingerprints: map[string]string{"agentguard/v1": hex.EncodeToString(fingerprint[:])},
+		PartialFingerprints: map[string]string{fingerprintKey: hash, gitHubFingerprintKey: hash + ":1"},
 		Properties:          sarifResultProperties{Severity: f.Severity, Subject: subject},
 	}
 }

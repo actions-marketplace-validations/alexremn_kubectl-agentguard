@@ -103,7 +103,7 @@ func TestYAML_KeepsEveryCharacterOfAName(t *testing.T) {
 			name.WriteRune(r)
 		}
 	}
-	want := []string{name.String(), "a\u0085---\u0085kind: Role", "a\u009b31m"}
+	want := []string{name.String(), "a\u0085---\u0085kind: Role", "a\u009b31m", "a\U000e0001\U000f0000b"}
 	out := capture(t, func(w io.Writer) error { return render.AuditYAML(w, &audit.Report{Warnings: want}, offlineMeta) })
 	var got struct{ Warnings []string }
 	if err := yaml.Unmarshal([]byte(out), &got); err != nil {
@@ -114,29 +114,31 @@ func TestYAML_KeepsEveryCharacterOfAName(t *testing.T) {
 	}
 }
 
-func TestJSON_EscapesCharactersThatDriveATerminal(t *testing.T) {
-	const unsafe = "\u007f\u0085\u009b\u061c\u200b\u200f\u2028\u202a\u202e\u2066\u2069\ufeff"
-	const name = "a\u009b31m\u202eb" + unsafe + "é智"
-	f := adminFinding()
-	f.Subject = audit.Subject{Kind: audit.KindUser, Name: name}
-	report := &audit.Report{Findings: []audit.Finding{f}}
-	out := capture(t, func(w io.Writer) error { return render.AuditJSON(w, report, offlineMeta) })
-	var got audit.Report
-	if err := json.Unmarshal([]byte(out), &got); err != nil {
-		t.Fatal(err)
-	}
-	if got.Findings[0].Subject.Name != name {
-		t.Errorf("want the name unchanged, got %q", got.Findings[0].Subject.Name)
-	}
-	for format, text := range map[string]string{
-		"json":  out,
-		"sarif": capture(t, func(w io.Writer) error { return render.SARIF(w, report, "v1") }),
-	} {
-		if strings.ContainsAny(text, unsafe) {
-			t.Errorf("%s: want no raw control or bidi character: %q", format, text)
+func TestOutput_NeverHoldsARawInvisibleCharacter(t *testing.T) {
+	for class, text := range invisible {
+		name := ordinaryText + text + "31m"
+		f := adminFinding()
+		f.Subject = audit.Subject{Kind: audit.KindUser, Name: name}
+		report := &audit.Report{Findings: []audit.Finding{f}}
+		outputs := map[string]string{
+			"table": auditTable(t, report, false),
+			"json":  capture(t, func(w io.Writer) error { return render.AuditJSON(w, report, offlineMeta) }),
+			"sarif": capture(t, func(w io.Writer) error { return render.SARIF(w, report, "v1") }),
 		}
-		if !strings.Contains(text, "é智") {
-			t.Errorf("%s: want printable text left as it is", format)
+		for format, out := range outputs {
+			if strings.ContainsAny(out, text) {
+				t.Errorf("%s in %s: want no raw character: %q", class, format, out)
+			}
+			if !strings.Contains(out, ordinaryText) {
+				t.Errorf("%s in %s: want ordinary text left as it is", class, format)
+			}
+		}
+		var got audit.Report
+		if err := json.Unmarshal([]byte(outputs["json"]), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Findings[0].Subject.Name != name {
+			t.Errorf("%s: want the name unchanged in JSON, got %q", class, got.Findings[0].Subject.Name)
 		}
 	}
 }
