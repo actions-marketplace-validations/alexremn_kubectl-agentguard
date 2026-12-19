@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -83,11 +84,19 @@ func TestLoadAndCheck_ReportTheUnpinnedStatementsOfEachFixture(t *testing.T) {
 			},
 			warnings: []string{"aws_iam_role_policy_attachment.both: role is not statically resolvable"},
 		},
+		{fixture: "other-trust"},
 		{
-			fixture: "other-trust",
+			fixture: "mixed-trust",
 			want: []string{
-				"lambda(aws_iam_role.lambda) aws_iam_role.lambda sid= iam:PassRole missing=" + bothTags + " trust=other testdata/other-trust/main.tf:9",
+				"mixed(aws_iam_role.mixed) aws_iam_role.mixed sid= iam:PassRole missing=" + bothTags + " trust=other testdata/mixed-trust/main.tf:32",
 			},
+		},
+		{
+			fixture: "templated-arn",
+			want: []string{
+				"agent(aws_iam_role.agent) aws_iam_role.agent sid= iam:PassRole missing=" + bothTags + " trust=pod-identity testdata/templated-arn/main.tf:14",
+			},
+			warnings: []string{"aws_eks_pod_identity_association.unknown_name: role_arn does not name a role of this directory; association ignored"},
 		},
 		{
 			fixture: "jsonencode",
@@ -96,7 +105,7 @@ func TestLoadAndCheck_ReportTheUnpinnedStatementsOfEachFixture(t *testing.T) {
 				"(aws_iam_role.worker) aws_iam_role_policy.heredoc sid=Heredoc iam:PassRole missing=" + bothTags + " trust=none testdata/jsonencode/main.tf:30",
 			},
 			warnings: []string{
-				"main.tf:1: aws_iam_role.worker: policy is not statically resolvable (value is only known at plan time); not audited",
+				"main.tf:1: aws_iam_role.worker: policy is not statically resolvable (value is only known at plan time); not audited; a role with this trust policy is audited as not pinned",
 				"aws_iam_role_policy.broken_by_interpolation: policy is not statically resolvable (",
 				"aws_iam_role_policy.from_file: policy is not statically resolvable (function file is not evaluated); not audited",
 				"aws_iam_role_policy.from_local: policy is not statically resolvable (value is only known at plan time); not audited",
@@ -135,7 +144,7 @@ func TestLoadAndCheck_ReportTheUnpinnedStatementsOfEachFixture(t *testing.T) {
 		{
 			fixture: "two-dirs",
 			want: []string{
-				"agent-a(aws_iam_role.agent) aws_iam_role_policy.agent sid= iam:PassRole missing=" + bothTags + " trust=other testdata/two-dirs/a/main.tf:8",
+				"agent-a(aws_iam_role.agent) aws_iam_role_policy.agent sid= iam:PassRole missing=" + bothTags + " trust=pod-identity testdata/two-dirs/a/main.tf:11",
 				"- aws_iam_role_policy.elsewhere sid= iam:PassRole missing=" + bothTags + " trust=none testdata/two-dirs/c/main.tf:3",
 			},
 			warnings: []string{"two-dirs/c/main.tf:1: aws_iam_role_policy.elsewhere: role is not statically resolvable"},
@@ -163,7 +172,8 @@ func TestLoadAndCheck_ReportTheUnpinnedStatementsOfEachFixture(t *testing.T) {
 		},
 		{fixture: "split-files"},
 		{
-			fixture: "policy-versions",
+			fixture:  "policy-versions",
+			warnings: []string{"testdata/policy-versions/details.json: 2 policy versions that are not the default version were skipped"},
 			want: []string{
 				"- testdata/policy-versions/details.json#$.Policies[1].PolicyVersionList[0].Document sid=BrokenNow iam:PassRole missing=" + bothTags + " trust=none testdata/policy-versions/details.json:1",
 			},
@@ -210,8 +220,9 @@ func TestCheck_ReportsThePinnedFixturesOnceTheirPinsAreGone(t *testing.T) {
 
 func TestLoad_LinksPodIdentityAssociationsToTheirRoles(t *testing.T) {
 	for fixture, want := range map[string][]string{
-		"association": {"/agents/ai-agent agent", "prod/ops/deployer agent"},
-		"plan":        {"prod/agents/ai-agent agent"},
+		"association":   {"/agents/ai-agent agent", "prod/ops/deployer agent"},
+		"plan":          {"prod/agents/ai-agent agent"},
+		"templated-arn": {"prod/agents/whole agent", "prod/agents/with-path agent"},
 	} {
 		t.Run(fixture, func(t *testing.T) {
 			inv := mustLoad(t, filepath.Join("testdata", fixture))
@@ -271,6 +282,28 @@ func TestLoad_AuditsTheKnownActionsOfAPartlyKnownStatement(t *testing.T) {
 	}
 }
 
+func TestLoad_NeedsLittleMemoryForDeeplyNestedLongKeys(t *testing.T) {
+	const depth, keyLength, limit = 800, 400, 20 << 20
+	opening := strings.Repeat(`{"`+strings.Repeat("k", keyLength)+`": `, depth)
+	for name, leaf := range map[string]string{
+		"nothing inside":       "1",
+		"many policies inside": "[" + strings.Repeat(`{"Statement": []},`, 500) + "1]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := writeFiles(t, map[string]string{"deep.json": opening + leaf + strings.Repeat("}", depth)})
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+
+			mustLoad(t, dir)
+
+			runtime.ReadMemStats(&after)
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > limit {
+				t.Errorf("Load allocated %d MiB, want at most %d", allocated>>20, limit>>20)
+			}
+		})
+	}
+}
+
 func TestLoad_KeepsRolesOfFilesWithDifferentTrustPoliciesApart(t *testing.T) {
 	role := func(condition string) string {
 		return `{"RoleName": "agent",
@@ -302,8 +335,8 @@ func TestLoad_FailsOnInputThatCannotBeAudited(t *testing.T) {
 		{"malformed Terraform", "testdata/malformed-tf", "testdata/malformed-tf/bad.tf:4"},
 		{"missing directory", "testdata/no-such-dir", "no-such-dir"},
 		{"a file instead of a directory", "testdata/plan/plan.json", "not a directory"},
-		{"empty directory", t.TempDir(), "no *.tf or *.json files"},
-		{"only hidden directories", writeFiles(t, map[string]string{".terraform/x.json": "{}", "readme.txt": ""}), "no *.tf or *.json files"},
+		{"empty directory", t.TempDir(), "no *.tf, *.tofu or *.json files"},
+		{"only the cache of Terraform", writeFiles(t, map[string]string{".terraform/x.json": "{}", "readme.txt": ""}), "no *.tf, *.tofu or *.json files"},
 		{"oversized file", big, "big.json"},
 	}
 	for _, tt := range tests {
@@ -313,6 +346,25 @@ func TestLoad_FailsOnInputThatCannotBeAudited(t *testing.T) {
 				t.Errorf("Load error = %v, want it to contain %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestLoad_CountsOpenBracketsAfterUnbalancedClosers(t *testing.T) {
+	for name, content := range map[string]string{
+		"closers first":     "a = " + strings.Repeat(")", 200_000) + "\nb = " + strings.Repeat("(", 200_000),
+		"mismatched closer": "a = " + strings.Repeat("(]", 200_000),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Load(writeFiles(t, map[string]string{"main.tf": content})); err == nil || !strings.Contains(err.Error(), "main.tf:1: ") {
+				t.Errorf("Load error = %.200v", err)
+			}
+		})
+	}
+}
+
+func TestLoad_AcceptsBracketsAndTemplatesOfEveryKind(t *testing.T) {
+	if inv := mustLoad(t, "testdata/brackets"); len(inv.Warnings) != 0 {
+		t.Errorf("warnings = %q", inv.Warnings)
 	}
 }
 
@@ -364,19 +416,16 @@ func TestLoad_NamesWhatAPlanLeavesUnknownUntilApply(t *testing.T) {
 	}
 }
 
-func TestLoad_AuditsTheFirstOfTwoDefinitionsAndWarns(t *testing.T) {
-	policy := func(action string) string {
-		return `resource "aws_iam_policy" "p" {
-  policy = jsonencode({ Statement = { Effect = "Allow", Action = "` + action + `", Resource = "*" } })
-}`
-	}
-	inv := mustLoad(t, writeFiles(t, map[string]string{"main.tf": policy("iam:PassRole"), "override.tf": policy("s3:*")}))
+func TestLoad_ReadsHiddenDirectoriesExceptTheCachesOfTools(t *testing.T) {
+	inv := mustLoad(t, writeFiles(t, map[string]string{
+		"a/.hidden/policy.json": passRoleJSON,
+		".terraform/x.json":     passRoleJSON,
+		"a/.terraform/x.json":   passRoleJSON,
+		".git/x.json":           passRoleJSON,
+	}))
 
-	if got := Check(inv); len(got) != 1 || len(inv.Unattached) != 1 {
-		t.Errorf("violations = %q", summaries(got))
-	}
-	if len(inv.Warnings) != 1 || !strings.Contains(inv.Warnings[0], "override.tf:1: aws_iam_policy.p: defined more than once") {
-		t.Errorf("warnings = %q", inv.Warnings)
+	if len(inv.Unattached) != 1 || !strings.Contains(inv.Unattached[0].Name, "a/.hidden/policy.json") {
+		t.Errorf("got %d policies, want only the one in .hidden", len(inv.Unattached))
 	}
 }
 
@@ -400,58 +449,285 @@ func TestLoad_DoesNotFollowSymlinks(t *testing.T) {
 }
 
 func TestLoad_WarnsThatTerraformJSONSyntaxIsNotRead(t *testing.T) {
-	inv := mustLoad(t, writeFiles(t, map[string]string{"main.tf.json": `{"resource": {}}`}))
+	inv := mustLoad(t, writeFiles(t, map[string]string{"main.tf.json": `{"resource": {}}`, "main.tofu.json": "{}"}))
 
-	if len(inv.Warnings) != 1 || !strings.Contains(inv.Warnings[0], "main.tf.json: Terraform JSON syntax is not supported") {
+	if len(inv.Warnings) != 2 || !strings.Contains(inv.Warnings[0], "main.tf.json: Terraform JSON syntax is not supported") {
 		t.Errorf("warnings = %q", inv.Warnings)
 	}
 }
 
-func TestLoad_DecodesEveryPartOfATerraformPolicyDocument(t *testing.T) {
-	dir := writeFiles(t, map[string]string{"main.tf": `
-resource "aws_iam_role" "r" {
-  name               = "r-${var.env}"
-  assume_role_policy = data.aws_iam_policy_document.d.json
+func TestLoad_DoesNotTakeAnIncompleteTrustPolicyForPinned(t *testing.T) {
+	const notPinned = "; a role with this trust policy is audited as not pinned"
+	terraform := func(trustBody string) map[string]string {
+		return map[string]string{"main.tf": `
+data "aws_iam_policy_document" "trust" {` + trustBody + `
 }
-data "aws_iam_policy_document" "d" {
+resource "aws_iam_role" "agent" {
+  name               = "agent"
+  assume_role_policy = data.aws_iam_policy_document.trust.json
+}
+resource "aws_iam_role_policy" "pass" {
+  role   = aws_iam_role.agent.id
+  policy = jsonencode({ Statement = { Effect = "Allow", Action = "iam:PassRole", Resource = "*" } })
+}
+`}
+	}
+	with := func(files map[string]string, name, content string) map[string]string {
+		files[name] = content
+		return files
+	}
+	role := func(trust string) string {
+		return `{"RoleName": "agent", "AssumeRolePolicyDocument": ` + trust + `, "RolePolicyList": [{"PolicyDocument": ` + passRoleJSON + `}]}`
+	}
+	tests := []struct {
+		name     string
+		files    map[string]string
+		warnings []string // substrings; nil: complete and pinned
+	}{
+		{"complete Terraform", terraform(pinnedStatementHCL), nil},
+		{"complete JSON", map[string]string{"a.json": role(`{"Statement": [` + pinnedStatementJSON + `]}`)}, nil},
+		{"dynamic statement", terraform(pinnedStatementHCL + `
+  dynamic "statement" {
+    for_each = var.more
+    content {}
+  }`), []string{`dynamic "statement"; only the literal parts are audited` + notPinned}},
+		{"dynamic principals", terraform(strings.Replace(pinnedStatementHCL, "actions =", `dynamic "principals" {
+      for_each = var.more
+      content {}
+    }
+    actions =`, 1)), []string{`dynamic "principals"; only the literal parts are audited` + notPinned}},
+		{"source documents", terraform("\nsource_policy_documents = [var.more]\n" + pinnedStatementHCL),
+			[]string{"source_policy_documents; only the literal parts are audited" + notPinned}},
+		{"a second definition in an override file", with(terraform(pinnedStatementHCL), "override.tf", `data "aws_iam_policy_document" "trust" {}`),
+			[]string{"override.tf:1; all definitions are audited together, without their Deny statements" + notPinned}},
+		{"undecodable JSON statement", map[string]string{"a.json": role(`{"Statement": [` + pinnedStatementJSON + `, {"Effect": {"Ref": "X"}}]}`)},
+			[]string{"statement 2: the Effect is neither Allow nor Deny, or only known at plan time; statement not audited" + notPinned}},
+		{"a second trust policy in the file", map[string]string{"a.json": `[` + role(`{"Statement": [`+pinnedStatementJSON+`]}`) + `, ` + role(`{"Statement": [`+openStatementJSON+`]}`) + `]`},
+			[]string{`role "agent" has more than one trust policy in this file; only the first one is used` + notPinned}},
+		{"a second trust policy that cannot be read", map[string]string{"a.json": `[` + role(`{"Statement": [`+pinnedStatementJSON+`]}`) + `, ` + role(`"%7B%7D"`) + `]`},
+			[]string{"not audited" + notPinned}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := mustLoad(t, writeFiles(t, tt.files))
+
+			if got := Check(inv); (len(got) > 0) != (tt.warnings != nil) {
+				t.Errorf("violations = %q", summaries(got))
+			}
+			if len(inv.Warnings) != len(tt.warnings) {
+				t.Fatalf("warnings = %q, want %d", inv.Warnings, len(tt.warnings))
+			}
+			for i, want := range tt.warnings {
+				if !strings.HasSuffix(inv.Warnings[i], want) {
+					t.Errorf("warning %d = %q, want it to end in %q", i, inv.Warnings[i], want)
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_AuditsARolePartUnderEveryRoleOfThatName(t *testing.T) {
+	role := func(statement string) string {
+		return `{"RoleName": "agent", "AssumeRolePolicyDocument": {"Statement": [` + statement + `]}}`
+	}
+	pinned, open := role(pinnedStatementJSON), role(openStatementJSON)
+	part := `{"RoleName": "agent", "PolicyName": "pass", "PolicyDocument": ` + passRoleJSON + `}`
+	denying := `{"RoleName": "agent", "PolicyName": "deny", "PolicyDocument": {"Statement": {"Effect": "Deny", "Action": "*", "Resource": "*"}}}`
+	const ambiguous = `role "agent" is ambiguous: 2 roles of this directory have that name; its policies are audited under each of them`
+	tests := []struct {
+		name  string
+		files []string // contents, in file order
+		want  int      // violations
+		warns int      // warnings about the ambiguous name
+	}{
+		{"pinned, part", []string{pinned, part}, 0, 0},
+		{"part, pinned", []string{part, pinned}, 0, 0},
+		{"pinned, open, part", []string{pinned, open, part}, 1, 1},
+		{"pinned, part, open", []string{pinned, part, open}, 1, 1},
+		{"open, pinned, part", []string{open, pinned, part}, 1, 1},
+		{"open, part, pinned", []string{open, part, pinned}, 1, 1},
+		{"part, pinned, open", []string{part, pinned, open}, 1, 1},
+		{"part, open, pinned", []string{part, open, pinned}, 1, 1},
+		{"two pinned roles", []string{pinned, part, pinned}, 0, 1},
+		{"a Deny for the only role", []string{open, part, denying}, 0, 0},
+		{"a Deny that may be for the other role", []string{open, part, denying, pinned}, 1, 2},
+		{"no trust policy", []string{part}, 1, 0},
+		{"a Deny, no trust policy", []string{part, denying}, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := map[string]string{}
+			for i, content := range tt.files {
+				files[fmt.Sprintf("%d.json", i)] = content
+			}
+
+			inv := mustLoad(t, writeFiles(t, files))
+
+			if got := Check(inv); len(got) != tt.want {
+				t.Errorf("violations = %q, want %d", summaries(got), tt.want)
+			}
+			if len(inv.Warnings) != tt.warns {
+				t.Fatalf("warnings = %q, want %d", inv.Warnings, tt.warns)
+			}
+			for _, warning := range inv.Warnings {
+				if !strings.HasSuffix(warning, ambiguous) {
+					t.Errorf("warning = %q", warning)
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_DoesNotLetARoleReadFromJSONVouchForAnUnresolvedTerraformTrust(t *testing.T) {
+	inv := mustLoad(t, writeFiles(t, map[string]string{
+		"main.tf": `resource "aws_iam_role" "agent" {
+  name               = "agent"
+  assume_role_policy = var.trust
+}
+resource "aws_iam_role_policy" "pass" {
+  role   = aws_iam_role.agent.id
+  policy = jsonencode({ Statement = { Effect = "Allow", Action = "iam:PassRole", Resource = "*" } })
+}`,
+		"role.json": `{"RoleName": "agent", "AssumeRolePolicyDocument": {"Statement": [` + pinnedStatementJSON + `]}}`,
+	}))
+
+	if got := Check(inv); len(got) != 1 || got[0].Trust != "none" {
+		t.Errorf("violations = %q, want the one of the Terraform role", summaries(got))
+	}
+}
+
+func TestLoad_WarnsThatAnUnknownTagPatternCouldBeAWildcard(t *testing.T) {
+	const suffix = "is not statically known and could be a wildcard; it is accepted as a pin"
+	policy := func(operator, value string) map[string]string {
+		return map[string]string{"main.tf": `resource "aws_iam_policy" "p" {
+  policy = jsonencode({ Statement = { Sid = "S", Effect = "Allow", Action = "iam:PassRole", Resource = "*", Condition = {
+    ` + operator + ` = { "aws:PrincipalTag/eks-cluster-name" = ` + value + `, "aws:PrincipalTag/kubernetes-namespace" = "n", "aws:PrincipalTag/team" = var.team }
+  } } })
+}`}
+	}
+	inJSON := map[string]string{"p.json": `{"Statement": {"Effect": "Allow", "Action": "iam:PassRole", "Resource": "*", "Condition": {"StringLike": {
+		"aws:PrincipalTag/eks-cluster-arn": {"Ref": "X"}, "aws:PrincipalTag/kubernetes-namespace": "n"}}}}`}
+	tests := []struct {
+		name  string
+		files map[string]string
+		want  string // the warning; "" for none
+	}{
+		{"StringEquals", policy("StringEquals", "var.cluster"), ""},
+		{"StringLike", policy("StringLike", "var.cluster"),
+			"main.tf:1: aws_iam_policy.p: statement 1 (S): the StringLike value of aws:PrincipalTag/eks-cluster-name " + suffix},
+		{"StringLike with a literal part", policy("StringLike", `"prod-${var.cluster}"`), ""},
+		{"StringLike in JSON", inJSON, "p.json#$: statement 1: the StringLike value of aws:PrincipalTag/eks-cluster-arn " + suffix},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inv := mustLoad(t, writeFiles(t, tt.files))
+
+			if got := Check(inv); len(got) != 0 {
+				t.Errorf("violations = %q, want none", summaries(got))
+			}
+			if tt.want == "" && len(inv.Warnings) == 0 {
+				return
+			}
+			if tt.want == "" || len(inv.Warnings) != 1 || !strings.HasSuffix(inv.Warnings[0], tt.want) {
+				t.Errorf("warnings = %q, want %q", inv.Warnings, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoad_DoesNotTrustALiteralPinNextToADynamicCondition(t *testing.T) {
+	policy := func(extra string) map[string]string {
+		return map[string]string{"main.tf": `
+data "aws_iam_policy_document" "pass" {
   statement {
-    not_actions   = ["iam:*"]
-    not_resources = ["arn:x"]
-    principals {
-      type        = "*"
-      identifiers = ["*"]
-    }
-    principals {
-      type        = "AWS"
-      identifiers = var.accounts
-    }
-    condition {
-      test     = "StringLike"
-      variable = "aws:PrincipalArn"
-      values   = ["a-&{aws:username}", "b-${var.x}"]
-    }
-    condition {
-      test     = "StringLike"
-      variable = "aws:PrincipalArn"
-      values   = ["c"]
+    actions   = ["iam:PassRole"]
+    resources = ["*"]` + strings.ReplaceAll(pinnedConditionsHCL, "RequestTag", "PrincipalTag") + extra + `
+  }
+}`}
+	}
+
+	if inv := mustLoad(t, writeFiles(t, policy(""))); len(Check(inv)) != 0 || len(inv.Warnings) != 0 {
+		t.Errorf("literal pins: violations = %q, warnings = %q, want none", summaries(Check(inv)), inv.Warnings)
+	}
+
+	inv := mustLoad(t, writeFiles(t, policy(`
+    dynamic "condition" {
+      for_each = var.more
+      content {}
+    }`)))
+	if got := Check(inv); len(got) != 1 || strings.Join(got[0].Missing, ",") != bothTags {
+		t.Errorf("violations = %q, want one that misses both tags", summaries(got))
+	}
+	if len(inv.Warnings) != 1 || !strings.Contains(inv.Warnings[0], `not statically resolvable: dynamic "condition"`) {
+		t.Errorf("warnings = %q", inv.Warnings)
+	}
+}
+
+func TestLoad_KeepsAPinInEveryResourceNextToAnUnknownCondition(t *testing.T) {
+	for name, content := range map[string]string{
+		"dynamic condition": `
+data "aws_iam_policy_document" "pass" {
+  statement {
+    actions = ["iam:PassRole"]
+    resources = [
+      "arn:aws:iam::1:role/&{aws:PrincipalTag/eks-cluster-name}/&{aws:PrincipalTag/kubernetes-namespace}/*",
+      "arn:aws:iam::2:role/&{aws:PrincipalTag/eks-cluster-name}/&{aws:PrincipalTag/kubernetes-namespace}/*",
+    ]
+    dynamic "condition" {
+      for_each = var.more
+      content {}
     }
   }
-}`})
+}`,
+		"unknown Condition": `
+resource "aws_iam_policy" "pass" {
+  policy = jsonencode({ Statement = {
+    Effect    = "Allow"
+    Action    = "iam:PassRole"
+    Resource  = "arn:aws:iam::1:role/$${aws:PrincipalTag/eks-cluster-name}/$${aws:PrincipalTag/kubernetes-namespace}/*"
+    Condition = var.x
+  } })
+}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			inv := mustLoad(t, writeFiles(t, map[string]string{"main.tf": content}))
 
-	role := mustLoad(t, dir).Roles[0]
+			if len(inv.Unattached) != 1 || len(inv.Unattached[0].Statements) != 1 {
+				t.Fatalf("the statement was not loaded: %+v", inv.Unattached)
+			}
+			if got := Check(inv); len(got) != 0 {
+				t.Errorf("violations = %q, want none", summaries(got))
+			}
+		})
+	}
+}
 
-	want := Statement{
-		Effect:     "Allow",
-		NotActions: []string{"iam:*"},
-		Resources:  []string{},
-		Principals: map[string][]string{"*": {"*"}, "AWS": {Unknown}},
-		Conditions: []Condition{{Operator: "StringLike", Key: "aws:PrincipalArn", Values: []string{"a-${aws:username}", "b-" + Unknown, "c"}}},
-		Source:     Source{File: filepath.ToSlash(filepath.Join(dir, "main.tf")), Line: 7},
-	}
-	if got := role.Trust.Statements[0]; !reflect.DeepEqual(got, want) {
-		t.Errorf("statement =\n%+v, want\n%+v", got, want)
-	}
-	if role.Name != "" {
-		t.Errorf("a role name with an interpolation is not statically known, got %q", role.Name)
+func TestLoad_WarnsThatAnUnknownSubjectNamespaceCouldBeAWildcard(t *testing.T) {
+	for operator, want := range map[string]string{
+		"StringEquals": "",
+		"StringLike":   "aws_iam_role.agent: statement 1: the StringLike value of (unknown):sub is not statically known and could be a wildcard; it is accepted as a pin",
+	} {
+		t.Run(operator, func(t *testing.T) {
+			inv := mustLoad(t, writeFiles(t, map[string]string{"main.tf": `
+resource "aws_iam_role" "agent" {
+  assume_role_policy = jsonencode({ Statement = {
+    Effect    = "Allow"
+    Action    = "sts:AssumeRoleWithWebIdentity"
+    Principal = { Federated = aws_iam_openid_connect_provider.eks.arn }
+    Condition = { ` + operator + ` = { "${local.oidc}:sub" = "system:serviceaccount:${var.namespace}:agent" } }
+  } })
+}
+resource "aws_iam_role_policy" "pass" {
+  role   = aws_iam_role.agent.id
+  policy = jsonencode({ Statement = { Effect = "Allow", Action = "iam:PassRole", Resource = "*" } })
+}`}))
+
+			if got := Check(inv); len(got) != 0 {
+				t.Errorf("violations = %q, want none", summaries(got))
+			}
+			if got := strings.Join(inv.Warnings, "|"); (want == "") != (got == "") || !strings.HasSuffix(got, want) {
+				t.Errorf("warnings = %q, want %q", got, want)
+			}
+		})
 	}
 }

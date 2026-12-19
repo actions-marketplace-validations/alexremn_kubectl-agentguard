@@ -1,9 +1,11 @@
 package eks
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -11,14 +13,24 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 )
 
-const dataPolicyDocument = "data.aws_iam_policy_document"
+const (
+	dataPolicyDocument = "data.aws_iam_policy_document"
+	trustAttribute     = "assume_role_policy"
+)
 
-// terraformBlock is one resource or data block.
+// terraformBlock is a resource or data source with all its definitions in the directory. There is more than one
+// when an override.tf file changes it, or when the configuration is invalid.
 type terraformBlock struct {
-	kind    string // "aws_iam_role", "data.aws_iam_policy_document"
-	address string // kind.name
-	source  Source
-	body    *hclsyntax.Body
+	kind        string // "aws_iam_role", "data.aws_iam_policy_document"
+	address     string // kind.name
+	source      Source // of the first definition
+	definitions []definition
+}
+
+// definition is one block. Terraform merges an override into the first definition attribute by attribute.
+type definition struct {
+	source Source
+	body   *hclsyntax.Body
 }
 
 // terraform links the IAM blocks of one directory by their addresses.
@@ -28,6 +40,7 @@ type terraform struct {
 	roles     map[string]*Role
 	policies  map[string]*Document // nil when the policy is not resolvable
 	used      map[string]bool      // addresses of documents and policies that another block refers to
+	trusted   map[string]bool      // addresses of documents that are a trust policy
 }
 
 func (s *scope) loadTerraform(files []string) error {
@@ -41,6 +54,7 @@ func (s *scope) loadTerraform(files []string) error {
 		roles:     map[string]*Role{},
 		policies:  map[string]*Document{},
 		used:      map[string]bool{},
+		trusted:   map[string]bool{},
 	}
 	// In this order every block finds what it refers to.
 	for _, step := range []struct {
@@ -60,33 +74,46 @@ func (s *scope) loadTerraform(files []string) error {
 			}
 		}
 	}
+	for _, b := range blocks {
+		if document, ok := t.documents[b.address]; ok {
+			t.warnAll(b, document.warnings(t.trusted[b.address]))
+		}
+	}
 	t.addUnattached(blocks)
 	return nil
 }
 
 // terraformBlocks returns the resource and data blocks of the directory, one for each address.
 func (s *scope) terraformBlocks(files []string) ([]terraformBlock, error) {
+	files = slices.DeleteFunc(slices.Clone(files), func(path string) bool { return !isTerraform(path) })
+	// Like Terraform: the override files last, in lexical order.
+	slices.SortStableFunc(files, func(a, b string) int { return cmp.Compare(overrideRank(a), overrideRank(b)) })
 	var blocks []terraformBlock
-	seen := map[string]bool{}
+	indexOf := map[string]int{}
 	for _, path := range files {
-		if !isTerraform(path) {
-			continue
-		}
 		found, err := s.parseTerraform(path)
 		if err != nil {
 			return nil, err
 		}
 		for _, b := range found {
-			if seen[b.address] { // an override.tf file, or an invalid configuration
-				s.inv.warnf("%s:%d: %s: defined more than once in this directory; only the first definition is audited",
-					b.source.File, b.source.Line, b.address)
+			if i, ok := indexOf[b.address]; ok {
+				blocks[i].definitions = append(blocks[i].definitions, b.definitions...)
 				continue
 			}
-			seen[b.address] = true
+			indexOf[b.address] = len(blocks)
 			blocks = append(blocks, b)
 		}
 	}
 	return blocks, nil
+}
+
+// overrideRank is 1 for override.tf and *_override.tf, else 0.
+func overrideRank(path string) int {
+	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	if name == "override" || strings.HasSuffix(name, "_override") {
+		return 1
+	}
+	return 0
 }
 
 // parseTerraform returns the resource and data blocks of one file.
@@ -126,42 +153,61 @@ func (s *scope) parseTerraform(path string) ([]terraformBlock, error) {
 			if b.Type == "data" {
 				kind = "data." + kind
 			}
-			blocks = append(blocks, terraformBlock{kind: kind, address: kind + "." + b.Labels[1], source: source, body: b.Body})
+			blocks = append(blocks, terraformBlock{kind: kind, address: kind + "." + b.Labels[1], source: source,
+				definitions: []definition{{source: source, body: b.Body}}})
 		}
 	}
 	return blocks, nil
 }
 
 const (
-	maxNesting   = 1000   // open brackets and templates
-	maxOperators = 100000 // in one file
+	maxNesting    = 1000   // open brackets and templates
+	maxOperators  = 100000 // in one file
+	maxDirectives = 5000   // %{if} and %{for} in one file; the parser takes quadratic time for unclosed ones
 )
 
+// closerOf maps the tokens that open a bracket or a template to the ones that close them.
+var closerOf = map[hclsyntax.TokenType]hclsyntax.TokenType{
+	hclsyntax.TokenOBrack:          hclsyntax.TokenCBrack,
+	hclsyntax.TokenOBrace:          hclsyntax.TokenCBrace,
+	hclsyntax.TokenOParen:          hclsyntax.TokenCParen,
+	hclsyntax.TokenOQuote:          hclsyntax.TokenCQuote,
+	hclsyntax.TokenOHeredoc:        hclsyntax.TokenCHeredoc,
+	hclsyntax.TokenTemplateInterp:  hclsyntax.TokenTemplateSeqEnd,
+	hclsyntax.TokenTemplateControl: hclsyntax.TokenTemplateSeqEnd,
+}
+
 // checkDepth rejects a file that nests so deeply that the recursive HCL parser and evaluator would overflow
-// the stack, which ends the process and cannot be recovered from. Brackets nest until they are closed.
+// the stack, which ends the process and cannot be recovered from. Brackets nest until they are closed; a file
+// that closes one it did not open is invalid, and the parser would lose count in it, so it is rejected too.
 // Operators, index brackets and template directives can also nest one into the next without an end in sight,
 // so their number is limited as a whole, far above that of any real file.
 func checkDepth(content []byte, name string) error {
 	tokens, _ := hclsyntax.LexConfig(content, name, hcl.InitialPos) // ParseConfig reports the diagnostics
-	depth, operators := 0, 0
+	var open []hclsyntax.TokenType                                  // the closers that are due
+	operators, directives := 0, 0
 	for i := range tokens {
-		switch tokens[i].Type {
-		case hclsyntax.TokenOBrack, hclsyntax.TokenTemplateControl:
-			depth++
-			operators++
-		case hclsyntax.TokenOBrace, hclsyntax.TokenOParen, hclsyntax.TokenOQuote, hclsyntax.TokenOHeredoc, hclsyntax.TokenTemplateInterp:
-			depth++
+		tokenType, line := tokens[i].Type, tokens[i].Range.Start.Line
+		if closer, ok := closerOf[tokenType]; ok {
+			open = append(open, closer)
+		}
+		switch tokenType {
 		case hclsyntax.TokenCBrack, hclsyntax.TokenCBrace, hclsyntax.TokenCParen, hclsyntax.TokenCQuote, hclsyntax.TokenCHeredoc,
 			hclsyntax.TokenTemplateSeqEnd:
-			depth--
-		case hclsyntax.TokenBang, hclsyntax.TokenMinus, hclsyntax.TokenPlus, hclsyntax.TokenStar, hclsyntax.TokenSlash,
+			if len(open) == 0 || open[len(open)-1] != tokenType {
+				return fmt.Errorf("%s:%d: unbalanced %q", name, line, tokens[i].Bytes)
+			}
+			open = open[:len(open)-1]
+		case hclsyntax.TokenTemplateControl:
+			directives++
+		case hclsyntax.TokenOBrack, hclsyntax.TokenBang, hclsyntax.TokenMinus, hclsyntax.TokenPlus, hclsyntax.TokenStar, hclsyntax.TokenSlash,
 			hclsyntax.TokenPercent, hclsyntax.TokenQuestion, hclsyntax.TokenAnd, hclsyntax.TokenOr, hclsyntax.TokenEqualOp,
 			hclsyntax.TokenNotEqual, hclsyntax.TokenLessThan, hclsyntax.TokenLessThanEq, hclsyntax.TokenGreaterThan,
 			hclsyntax.TokenGreaterThanEq:
 			operators++
 		}
-		if depth > maxNesting || operators > maxOperators {
-			return fmt.Errorf("%s:%d: nested too deeply", name, tokens[i].Range.Start.Line)
+		if len(open) > maxNesting || operators > maxOperators || directives > maxDirectives {
+			return fmt.Errorf("%s:%d: nested too deeply", name, line)
 		}
 	}
 	return nil
@@ -171,35 +217,82 @@ func (t *terraform) warn(b terraformBlock, format string, args ...any) {
 	t.inv.warnf("%s:%d: %s: %s", b.source.File, b.source.Line, b.address, fmt.Sprintf(format, args...))
 }
 
+func (t *terraform) warnAll(b terraformBlock, warnings []string) {
+	for _, warning := range warnings {
+		t.warn(b, "%s", warning)
+	}
+}
+
+// isRedefined reports whether the block has several definitions. Its policies are then audited together, which
+// finds what any of them allows. A Deny in one of them proves nothing, as it may not be in force.
+func (b terraformBlock) isRedefined() bool { return len(b.definitions) > 1 }
+
+// redefinitions returns a warning for every definition but the first.
+func (b terraformBlock) redefinitions(consequence string) []string {
+	warnings := make([]string, 0, len(b.definitions)-1)
+	for _, d := range b.definitions[1:] {
+		warnings = append(warnings, fmt.Sprintf("defined again at %s:%d; %s", d.source.File, d.source.Line, consequence))
+	}
+	return warnings
+}
+
+const (
+	auditedTogether = "all definitions are audited together, without their Deny statements"
+	lastValueUsed   = "the last value of every attribute is used"
+)
+
+// expression returns the expression of an attribute, from the last definition that has it; nil when none has.
+func (b terraformBlock) expression(attribute string) hclsyntax.Expression {
+	for _, d := range slices.Backward(b.definitions) {
+		if attr, ok := d.body.Attributes[attribute]; ok {
+			return attr.Expr
+		}
+	}
+	return nil
+}
+
 // text returns the value of an attribute when it is a statically known string, else "".
 func (b terraformBlock) text(attribute string) string {
-	attr, ok := b.body.Attributes[attribute]
-	if !ok {
-		return ""
-	}
-	if text, ok := evaluate(attr.Expr).(string); ok && isKnown(text) {
+	if text := b.partialText(attribute); isKnown(text) {
 		return text
 	}
 	return ""
 }
 
+// partialText returns the value of a string attribute, with Unknown for its unknown parts; "" when it is absent.
+func (b terraformBlock) partialText(attribute string) string {
+	expr := b.expression(attribute)
+	if expr == nil {
+		return ""
+	}
+	text, _ := evaluate(expr).(string)
+	return text
+}
+
 // reference returns the address of the resource an attribute refers to, or "".
 func (b terraformBlock) reference(attribute, resourceType string) string {
-	if attr, ok := b.body.Attributes[attribute]; ok {
-		return resourceReference(attr.Expr, resourceType)
+	if expr := b.expression(attribute); expr != nil {
+		return resourceReference(expr, resourceType)
 	}
 	return ""
 }
 
 func (t *terraform) addRole(b terraformBlock) {
 	role := &Role{Name: b.text("name"), Address: b.address, Source: b.source}
-	role.Trust = t.policyOf(b, b.body, "assume_role_policy")
-	for _, inline := range b.body.Blocks {
-		if inline.Type != "inline_policy" {
-			continue
-		}
-		if document := t.policyOf(b, inline.Body, "policy"); document != nil {
-			role.Policies = append(role.Policies, document)
+	role.Trust = t.policyOf(b, b.definitions, trustAttribute)
+	if role.Trust == nil {
+		role.Trust = &Document{Name: b.address, Source: b.source, Incomplete: true}
+	}
+	role.Trust.Incomplete = role.Trust.Incomplete || b.isRedefined()
+	t.warnAll(b, b.redefinitions(auditedTogether+notPinned))
+	for _, d := range b.definitions {
+		for _, inline := range d.body.Blocks {
+			if inline.Type != "inline_policy" {
+				continue
+			}
+			if document := t.policyOf(b, []definition{{source: d.source, body: inline.Body}}, "policy"); document != nil {
+				role.Policies = append(role.Policies, document)
+			}
 		}
 	}
 	t.roles[b.address] = role
@@ -207,11 +300,13 @@ func (t *terraform) addRole(b terraformBlock) {
 }
 
 func (t *terraform) addPolicy(b terraformBlock) {
-	t.policies[b.address] = t.policyOf(b, b.body, "policy")
+	t.warnAll(b, b.redefinitions(auditedTogether))
+	t.policies[b.address] = t.policyOf(b, b.definitions, "policy")
 }
 
 func (t *terraform) addRolePolicy(b terraformBlock) {
-	document := t.policyOf(b, b.body, "policy")
+	t.warnAll(b, b.redefinitions(auditedTogether))
+	document := t.policyOf(b, b.definitions, "policy")
 	if document == nil {
 		return
 	}
@@ -225,6 +320,7 @@ func (t *terraform) addRolePolicy(b terraformBlock) {
 }
 
 func (t *terraform) addAttachment(b terraformBlock) {
+	t.warnAll(b, b.redefinitions(lastValueUsed))
 	address := b.reference("policy_arn", "aws_iam_policy")
 	document, ok := t.policies[address]
 	if !ok {
@@ -255,7 +351,7 @@ func (t *terraform) rolesOf(b terraformBlock) []*Role {
 	if role := t.roles[b.reference("role", "aws_iam_role")]; role != nil {
 		return []*Role{role}
 	}
-	roles := t.rolesNamed(b.text("role"))
+	roles := rolesNamed(t.scope.roles, b.text("role"))
 	if len(roles) == 0 {
 		t.warn(b, "role is not statically resolvable to a role of this directory; its policy is audited as unattached")
 	}
@@ -263,6 +359,7 @@ func (t *terraform) rolesOf(b terraformBlock) []*Role {
 }
 
 func (t *terraform) addAssociation(b terraformBlock) {
+	t.warnAll(b, b.redefinitions(lastValueUsed))
 	association := namedAssociation{
 		Association: Association{
 			ClusterName:    b.text("cluster_name"),
@@ -270,7 +367,7 @@ func (t *terraform) addAssociation(b terraformBlock) {
 			ServiceAccount: b.text("service_account"),
 			Source:         b.source,
 		},
-		roleName: RoleNameFromARN(b.text("role_arn")),
+		roleName: roleNameOf(b.partialText("role_arn")),
 		label:    fmt.Sprintf("%s:%d: %s", b.source.File, b.source.Line, b.address),
 	}
 	if role := t.roles[b.reference("role_arn", "aws_iam_role")]; role != nil {
@@ -290,38 +387,77 @@ func (t *terraform) addUnattached(blocks []terraformBlock) {
 			t.inv.Unattached = append(t.inv.Unattached, document)
 		}
 		if document, ok := t.documents[b.address]; ok && !document.hasPrincipal {
-			t.inv.Unattached = append(t.inv.Unattached, &Document{Name: b.address, Statements: document.statements, Source: b.source})
+			t.inv.Unattached = append(t.inv.Unattached, document.document(b.address, b.source))
 		}
 	}
 }
 
-// policyOf resolves the policy expression in an attribute of body. It warns and returns nil when it cannot.
-func (t *terraform) policyOf(b terraformBlock, body *hclsyntax.Body, attribute string) *Document {
-	attr, ok := body.Attributes[attribute]
-	if !ok {
-		t.warn(b, "policy is not statically resolvable (no %s attribute); not audited", attribute)
-		return nil
+// policyOf returns the statements of the policy expressions that an attribute has in the definitions. It warns
+// about what it cannot resolve, and returns nil when nothing is left.
+func (t *terraform) policyOf(b terraformBlock, definitions []definition, attribute string) *Document {
+	isTrust, suffix := attribute == trustAttribute, ""
+	if isTrust {
+		suffix = notPinned
 	}
-	source := Source{File: b.source.File, Line: attr.NameRange.Start.Line}
-	if ref := reference(attr.Expr); len(ref) == 4 && ref[0]+"."+ref[1] == dataPolicyDocument && (ref[3] == "json" || ref[3] == "minified_json") {
-		address := dataPolicyDocument + "." + ref[2]
-		if document, ok := t.documents[address]; ok {
-			t.used[address] = true
-			return &Document{Name: b.address, Statements: document.statements, Source: source}
+	isDefined := false
+	var policy *Document
+	merged := map[string]bool{} // references; a document counts once, however often the definitions repeat it
+	for _, d := range definitions {
+		attr, ok := d.body.Attributes[attribute]
+		if !ok {
+			continue
 		}
-		t.warn(b, "policy is not statically resolvable (%s is not defined in this directory); not audited", address)
-		return nil
+		isDefined = true
+		if ref := strings.Join(reference(attr.Expr), "."); ref != "" {
+			if merged[ref] {
+				continue
+			}
+			merged[ref] = true
+		}
+		document, err := t.resolvePolicy(b, attr.Expr, Source{File: d.source.File, Line: attr.NameRange.Start.Line}, isTrust)
+		if err != nil {
+			t.warn(b, "policy is not statically resolvable (%v); not audited%s", err, suffix)
+			continue
+		}
+		if policy == nil {
+			document.Statements = slices.Clip(document.Statements) // shared with the document it comes from
+			policy = document
+			continue
+		}
+		policy.Incomplete = policy.Incomplete || document.Incomplete
+		policy.Statements = append(policy.Statements, document.Statements...)
 	}
-	raw, err := embeddedPolicy(attr.Expr)
+	if !isDefined {
+		t.warn(b, "policy is not statically resolvable (no %s attribute); not audited%s", attribute, suffix)
+	}
+	if policy != nil && b.isRedefined() {
+		policy.Statements = withoutDeny(policy.Statements)
+	}
+	return policy
+}
+
+func withoutDeny(statements []Statement) []Statement {
+	return slices.DeleteFunc(slices.Clone(statements), func(s Statement) bool { return s.Effect == "Deny" })
+}
+
+func (t *terraform) resolvePolicy(b terraformBlock, expr hclsyntax.Expression, source Source, isTrust bool) (*Document, error) {
+	if ref := reference(expr); len(ref) == 4 && ref[0]+"."+ref[1] == dataPolicyDocument && (ref[3] == "json" || ref[3] == "minified_json") {
+		address := dataPolicyDocument + "." + ref[2]
+		document, ok := t.documents[address]
+		if !ok {
+			return nil, fmt.Errorf("%s is not defined in this directory", address)
+		}
+		t.used[address] = true
+		t.trusted[address] = t.trusted[address] || isTrust
+		return document.document(b.address, source), nil
+	}
+	raw, err := embeddedPolicy(expr)
 	if err != nil {
-		t.warn(b, "policy is not statically resolvable (%v); not audited", err)
-		return nil
+		return nil, err
 	}
 	policy := decodePolicy(raw, source)
-	for _, problem := range policy.problems {
-		t.warn(b, "%s", problem)
-	}
-	return &Document{Name: b.address, Statements: policy.statements, Source: source}
+	t.warnAll(b, policy.warnings(isTrust))
+	return policy.document(b.address, source), nil
 }
 
 // embeddedPolicy returns the policy document in a jsonencode call or in a string that holds JSON.
@@ -354,29 +490,38 @@ func embeddedPolicy(expr hclsyntax.Expression) (map[string]any, error) {
 
 // addDocument reads the literal parts of an aws_iam_policy_document and names the others in one warning.
 func (t *terraform) addDocument(b terraformBlock) {
-	var document policyDocument
-	var unresolved []string
+	document := policyDocument{lost: b.redefinitions(auditedTogether)}
+	unresolved := make([]string, 0, len(b.definitions))
+	for _, d := range b.definitions {
+		unresolved = append(unresolved, document.addDefinition(d)...)
+	}
+	if len(unresolved) > 0 {
+		slices.Sort(unresolved)
+		document.lost = append(document.lost,
+			fmt.Sprintf("not statically resolvable: %s; only the literal parts are audited", strings.Join(slices.Compact(unresolved), ", ")))
+	}
+	if b.isRedefined() {
+		document.statements = withoutDeny(document.statements)
+	}
+	t.documents[b.address] = document
+}
+
+// addDefinition adds the literal statements of a definition and returns the parts that are not literal.
+func (p *policyDocument) addDefinition(d definition) (unresolved []string) {
 	for _, name := range []string{"source_policy_documents", "override_policy_documents", "source_json", "override_json"} {
-		if _, ok := b.body.Attributes[name]; ok {
+		if _, ok := d.body.Attributes[name]; ok {
 			unresolved = append(unresolved, name)
 		}
 	}
-	for _, sub := range b.body.Blocks {
+	for _, sub := range d.body.Blocks {
 		switch sub.Type {
 		case "statement":
 			statement, dynamic := rawStatement(sub.Body)
 			unresolved = append(unresolved, dynamic...)
-			document.add(statement, Source{File: b.source.File, Line: sub.TypeRange.Start.Line})
+			p.add(statement, Source{File: d.source.File, Line: sub.TypeRange.Start.Line})
 		case "dynamic":
 			unresolved = append(unresolved, dynamicName(dynamicLabel(sub)))
 		}
 	}
-	if len(unresolved) > 0 {
-		slices.Sort(unresolved)
-		t.warn(b, "not statically resolvable: %s; only the literal parts are audited", strings.Join(slices.Compact(unresolved), ", "))
-	}
-	for _, problem := range document.problems {
-		t.warn(b, "%s", problem)
-	}
-	t.documents[b.address] = document
+	return unresolved
 }

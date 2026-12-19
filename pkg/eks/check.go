@@ -13,6 +13,15 @@ const (
 	namespaceTag  = "kubernetes-namespace"
 )
 
+// The condition keys of a session tag: in an identity policy, and in the trust policy that lets the session in.
+const (
+	principalTagPrefix = "aws:PrincipalTag/"
+	requestTagPrefix   = "aws:RequestTag/"
+)
+
+// podIdentityPrincipal is the service that assumes the roles of EKS Pod Identity.
+const podIdentityPrincipal = "pods.eks.amazonaws.com"
+
 // Values of Violation.Trust.
 const (
 	trustPodIdentity = "pod-identity"
@@ -29,7 +38,7 @@ var dangerousActions = []string{"eks:CreatePodIdentityAssociation", "iam:PassRol
 func Check(inv *Inventory) []Violation {
 	var violations []Violation
 	for _, role := range inv.Roles {
-		if trust, pinned := classifyTrust(role.Trust); !pinned {
+		if trust, accepted := classifyTrust(role.Trust); !accepted {
 			violations = append(violations, checkPolicies(role.Policies, role, trust)...)
 		}
 	}
@@ -126,25 +135,80 @@ func missingTags(s *Statement) []string {
 // pinsTag reports whether the statement applies only to sessions with a certain value of the tag: by a
 // condition on the tag, or by the policy variable of the tag in another condition or in the resources. IAM needs
 // only one of the values or resources to match, so every one of them must have the variable.
+//
+// Next to a condition of which nothing is known (a dynamic block) only the resources count: the Terraform
+// provider merges conditions with the same operator and key, so the unknown one could add values to a literal one.
 func pinsTag(s *Statement, tag string) bool {
-	lacksVariable := func(value string) bool {
-		return !strings.Contains(strings.ToLower(value), "${aws:principaltag/"+tag+"}")
+	allHaveVariable := func(values []string) bool {
+		return len(values) > 0 && !slices.ContainsFunc(values, func(v string) bool { return !limitedByVariable(v, tag) })
 	}
-	allHaveVariable := func(values []string) bool { return len(values) > 0 && !slices.ContainsFunc(values, lacksVariable) }
-	if requiresKey(s, "aws:PrincipalTag/"+tag) || allHaveVariable(s.Resources) {
+	if allHaveVariable(s.Resources) {
+		return true
+	}
+	if slices.ContainsFunc(s.Conditions, func(c Condition) bool { return c.Operator == Unknown && c.Key == Unknown }) {
+		return false
+	}
+	if requiresKey(s, principalTagPrefix+tag) {
 		return true
 	}
 	return slices.ContainsFunc(s.Conditions, func(c Condition) bool {
-		return isPositive(c.Operator) && allHaveVariable(c.Values)
+		// A condition on a tag of the session compares the session with itself.
+		onSession := strings.HasPrefix(strings.ToLower(c.Key), strings.ToLower(principalTagPrefix))
+		return isPositive(c.Operator) && !onSession && allHaveVariable(c.Values)
 	})
+}
+
+// limitedByVariable reports whether value contains the policy variable of the tag, and nowhere with a wildcard
+// next to it: "*${aws:PrincipalTag/kubernetes-namespace}*" matches far more than that namespace. Text that is not
+// statically known could be a wildcard.
+func limitedByVariable(value, tag string) bool {
+	value = strings.ReplaceAll(value, Unknown, "*")
+	parts := strings.Split(strings.ToLower(value), "${"+strings.ToLower(principalTagPrefix)+tag+"}")
+	for i, part := range parts {
+		wildcardAfter := i > 0 && strings.TrimLeft(part, "*?") != part
+		wildcardBefore := i < len(parts)-1 && strings.TrimRight(part, "*?") != part
+		if wildcardAfter || wildcardBefore {
+			return false
+		}
+	}
+	return len(parts) > 1
 }
 
 // requiresKey reports whether a condition requires the key to have a certain value.
 func requiresKey(s *Statement, key string) bool {
-	return slices.ContainsFunc(s.Conditions, func(c Condition) bool {
-		return isPositive(c.Operator) && strings.EqualFold(c.Key, key) &&
-			len(c.Values) > 0 && !slices.ContainsFunc(c.Values, matchesAnything)
+	return slices.ContainsFunc(s.Conditions, func(c Condition) bool { return strings.EqualFold(c.Key, key) && requiresValue(c) })
+}
+
+// requiresValue reports whether the condition is true only for certain fixed values of its key. A value with a
+// policy variable is not fixed: it may be the very value it is compared with.
+func requiresValue(c Condition) bool {
+	return isPositive(c.Operator) && len(c.Values) > 0 && !slices.ContainsFunc(c.Values, func(value string) bool {
+		return matchesAnything(value) || strings.Contains(value, "${")
 	})
+}
+
+// possibleWildcards returns the keys of the StringLike conditions that count as a pin although their pattern
+// could be a wildcard: session tags of which the start of the name is not known, and the subjects of an OIDC provider
+// with a namespace that is not completely known.
+func possibleWildcards(s *Statement) []string {
+	var keys []string
+	for _, c := range s.Conditions {
+		if s.Effect == "Allow" && strings.EqualFold(c.Operator, "StringLike") && requiresNamespace(c) &&
+			slices.ContainsFunc(c.Values, func(subject string) bool { return !isKnown(subjectNamespace(subject)) }) {
+			keys = append(keys, c.Key)
+			continue
+		}
+		isTagKey := slices.ContainsFunc([]string{clusterTag, clusterARNTag, namespaceTag}, func(tag string) bool {
+			return strings.EqualFold(c.Key, principalTagPrefix+tag) || strings.EqualFold(c.Key, requestTagPrefix+tag)
+		})
+		isPattern := strings.HasSuffix(strings.ToLower(c.Operator), "stringlike")
+		if s.Effect == "Allow" && isTagKey && isPattern && requiresValue(c) && slices.ContainsFunc(c.Values, func(value string) bool {
+			return !isKnown(value) && matchesAnything(strings.ReplaceAll(value, Unknown, "*"))
+		}) {
+			keys = append(keys, c.Key)
+		}
+	}
+	return keys
 }
 
 // isPositive reports whether a condition operator is false for a request without the key. The IfExists,
@@ -158,42 +222,84 @@ func isPositive(operator string) bool {
 	}
 }
 
-// matchesAnything reports whether a tag value has only wildcards where the name is: "*", or
-// "arn:aws:eks:*:*:cluster/*" for a cluster ARN.
+// matchesAnything reports whether the name in a tag value starts with a wildcard: "*", "*a*" (which matches
+// nearly every namespace), or "arn:aws:eks:*:*:cluster/*" for a cluster ARN.
 func matchesAnything(value string) bool {
 	name := value[strings.LastIndex(value, "/")+1:]
-	return name != "" && strings.Trim(name, "*?") == ""
+	return strings.HasPrefix(name, "*") || strings.HasPrefix(name, "?")
 }
 
-// classifyTrust returns the kind of a trust policy and whether it lets in only named clusters and namespaces:
-// every statement that trusts EKS must. The kind is the one of the first statement that does not.
-func classifyTrust(trust *Document) (kind string, pinned bool) {
+// classifyTrust returns the kind of a trust policy and whether the policies of its role need no check. That is so
+// when no statement trusts EKS (no pod gets the role, and the session tags exist only there), or when every
+// Allow statement lets in only named clusters and namespaces: any of them is enough to get the role. Neither can
+// be said of a document with unknown parts. The kind is the one of the first statement that lets in more.
+func classifyTrust(trust *Document) (kind string, accepted bool) {
 	if trust == nil {
 		return trustNone, false
 	}
-	kind = trustOther
+	trustsEKS := false
+	var openKind, pinnedKind string
 	for i := range trust.Statements {
 		s := &trust.Statements[i]
-		var open bool
-		switch {
-		case s.Effect != "Allow":
+		if s.Effect != "Allow" {
 			continue
-		case slices.Contains(s.Principals["Service"], "pods.eks.amazonaws.com"):
-			kind, open = trustPodIdentity, !pinsRequestTags(s)
-		case trustsOIDC(s):
-			kind, open = trustIRSA, !pinsSubject(s)
 		}
-		if open {
-			return kind, false
+		statementKind, pinned := classifyTrustStatement(s)
+		trustsEKS = trustsEKS || statementKind != trustOther || mayTrustEKS(s)
+		if pinned {
+			pinnedKind = cmp.Or(pinnedKind, statementKind)
+		} else {
+			openKind = cmp.Or(openKind, statementKind)
 		}
 	}
-	return kind, kind != trustOther
+	kind = cmp.Or(openKind, pinnedKind, trustNone)
+	return kind, !trust.Incomplete && (!trustsEKS || openKind == "")
+}
+
+// mayTrustEKS reports whether a pod may get the role by a statement that does not name EKS: everybody may, or
+// the principals are not known well enough to rule it out.
+func mayTrustEKS(s *Statement) bool {
+	if len(s.Principals) == 0 { // NotPrincipal
+		return true
+	}
+	for principalType, identifiers := range s.Principals {
+		var isPossible func(identifier string) bool
+		switch principalType {
+		case "AWS":
+			isPossible = func(id string) bool { return id == "*" }
+		case "CanonicalUser":
+			continue
+		case "Service":
+			isPossible = func(id string) bool { return matchWildcard(strings.ReplaceAll(id, Unknown, "*"), podIdentityPrincipal) }
+		case "Federated": // trustsOIDC knows an OIDC provider by the action
+			isPossible = func(id string) bool { return !isKnown(id) && countUnknown(s.Actions) > 0 }
+		default:
+			return true
+		}
+		if slices.ContainsFunc(identifiers, isPossible) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyTrustStatement(s *Statement) (kind string, pinned bool) {
+	switch {
+	case slices.Contains(s.Principals["Service"], podIdentityPrincipal):
+		// Any other principal in the statement could choose the request tags itself.
+		onlyEKS := len(s.Principals) == 1 && len(s.Principals["Service"]) == 1
+		return trustPodIdentity, onlyEKS && pinsRequestTags(s)
+	case trustsOIDC(s):
+		return trustIRSA, pinsSubject(s)
+	default:
+		return trustOther, false
+	}
 }
 
 // pinsRequestTags reports whether a Pod Identity trust statement names the cluster and the namespace.
 func pinsRequestTags(s *Statement) bool {
-	const prefix = "aws:RequestTag/"
-	return requiresKey(s, prefix+namespaceTag) && (requiresKey(s, prefix+clusterTag) || requiresKey(s, prefix+clusterARNTag))
+	return requiresKey(s, requestTagPrefix+namespaceTag) &&
+		(requiresKey(s, requestTagPrefix+clusterTag) || requiresKey(s, requestTagPrefix+clusterARNTag))
 }
 
 // trustsOIDC reports whether the statement trusts an OIDC provider. A provider that Terraform creates in the
@@ -207,19 +313,24 @@ func trustsOIDC(s *Statement) bool {
 
 // pinsSubject reports whether an IRSA trust statement names the namespaces of its ServiceAccounts. The OIDC
 // provider already stands for the cluster.
-func pinsSubject(s *Statement) bool {
-	return slices.ContainsFunc(s.Conditions, func(c Condition) bool {
-		operator := strings.ToLower(c.Operator)
-		return (operator == "stringequals" || operator == "stringlike") &&
-			strings.HasSuffix(strings.ToLower(c.Key), ":sub") &&
-			len(c.Values) > 0 && !slices.ContainsFunc(c.Values, func(v string) bool { return !namesNamespace(v) })
+func pinsSubject(s *Statement) bool { return slices.ContainsFunc(s.Conditions, requiresNamespace) }
+
+// requiresNamespace reports whether the condition is true only for OIDC subjects of certain namespaces.
+func requiresNamespace(c Condition) bool {
+	return (strings.EqualFold(c.Operator, "StringEquals") || strings.EqualFold(c.Operator, "StringLike")) &&
+		strings.HasSuffix(strings.ToLower(c.Key), ":sub") &&
+		len(c.Values) > 0 && !slices.ContainsFunc(c.Values, func(subject string) bool {
+		namespace := subjectNamespace(subject)
+		return namespace == "" || strings.ContainsAny(namespace, "*?")
 	})
 }
 
-// namesNamespace reports whether an OIDC subject has the form system:serviceaccount:<namespace>:<name> without
-// a wildcard in the namespace.
-func namesNamespace(subject string) bool {
+// subjectNamespace returns the namespace of an OIDC subject system:serviceaccount:<namespace>:<name>, or "".
+func subjectNamespace(subject string) string {
 	rest, ok := strings.CutPrefix(subject, "system:serviceaccount:")
-	namespace, name, found := strings.Cut(rest, ":")
-	return ok && found && namespace != "" && name != "" && !strings.ContainsAny(namespace, "*?")
+	namespace, name, _ := strings.Cut(rest, ":")
+	if !ok || name == "" {
+		return ""
+	}
+	return namespace
 }

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,34 @@ type jsonFile struct {
 	source Source
 	roles  map[string]*Role // by role name
 	order  []*Role
+
+	path        []string // the way from the root to the value being walked: ".key", "[0]"
+	oldVersions int      // versions of managed policies that are not in force
+}
+
+// maxPathLength limits the paths in names and warnings; only hostile files nest longer ones.
+const maxPathLength = 1000
+
+// location names the value being walked: "<file>#$.Policies[0].Document". Of a very long path it keeps the end.
+func (f *jsonFile) location() string {
+	start, length := len(f.path), 0
+	for start > 0 && length+len(f.path[start-1]) <= maxPathLength {
+		start--
+		length += len(f.path[start])
+	}
+	root := "#$"
+	if start > 0 {
+		root = "#$..."
+	}
+	return f.source.File + root + strings.Join(f.path[start:], "")
+}
+
+// within runs visit with the path one step longer. The path is joined only by location: a string for every
+// level would take memory quadratic in the nesting.
+func (f *jsonFile) within(step string, visit func()) {
+	f.path = append(f.path, step)
+	visit()
+	f.path = f.path[:len(f.path)-1]
 }
 
 func (s *scope) loadJSON(path string) error {
@@ -28,82 +57,72 @@ func (s *scope) loadJSON(path string) error {
 	if err := json.Unmarshal(content, &root); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
 	}
-	if strings.HasSuffix(name, ".tf.json") {
+	if strings.HasSuffix(name, ".tf.json") || strings.HasSuffix(name, ".tofu.json") {
 		s.inv.warnf("%s: Terraform JSON syntax is not supported: only complete policy documents in it are audited", name)
 	}
 	// ponytail: encoding/json gives no positions, so everything is on line 1; a token scanner would replace it.
 	f := &jsonFile{scope: s, source: Source{File: name, Line: 1}, roles: map[string]*Role{}}
-	location := "$"
 	if plan, ok := root.(map[string]any); ok && plan["planned_values"] != nil {
 		// The rest of a plan repeats these resources as they were before the change.
-		root, location = plan["planned_values"], "$.planned_values"
+		f.within(".planned_values", func() { f.walk(plan["planned_values"], nil) })
+	} else {
+		f.walk(root, nil)
 	}
-	f.walk(root, location, nil)
-	for _, role := range f.order {
-		s.mergeRole(role)
+	if f.oldVersions > 0 {
+		s.inv.warnf("%s: %d policy versions that are not the default version were skipped", name, f.oldVersions)
 	}
+	s.roles = append(s.roles, f.order...)
 	return nil
 }
 
-// mergeRole adds a role read from a JSON file. "aws iam" prints the trust policy and the role policies with
-// separate commands, so a role may be spread over files; two trust policies, however, are two roles (say, of
-// two accounts), and one must not vouch for the other.
-func (s *scope) mergeRole(role *Role) {
-	for _, known := range s.rolesNamed(role.Name) {
-		if known.Trust == nil || role.Trust == nil {
-			if known.Trust == nil {
-				known.Trust = role.Trust
-			}
-			known.Policies = append(known.Policies, role.Policies...)
-			return
-		}
-	}
-	s.roles = append(s.roles, role)
-}
-
 // walk looks for policy documents in v. role is the role of the nearest ancestor that names one, or nil.
-func (f *jsonFile) walk(v any, path string, role *Role) {
+func (f *jsonFile) walk(v any, role *Role) {
 	if raw, ok := asPolicy(v); ok {
-		f.addPolicy(raw, path, role)
+		f.addPolicy(raw, role)
 		return
 	}
 	switch v := v.(type) {
 	case []any:
 		for i, item := range v {
-			f.walk(item, fmt.Sprintf("%s[%d]", path, i), role)
+			f.within("["+strconv.Itoa(i)+"]", func() { f.walk(item, role) })
 		}
 	case map[string]any:
-		if v["IsDefaultVersion"] == false { // an old version of a managed policy: not in force
+		if v["IsDefaultVersion"] == false {
+			f.oldVersions++
 			return
 		}
 		resourceType, _ := v["type"].(string)
 		if values, ok := v["values"].(map[string]any); ok {
 			address, _ := v["address"].(string)
-			if f.addResource(resourceType, address, values, path+".values", role) {
+			known := false
+			f.within(".values", func() { known = f.addResource(resourceType, address, values, role) })
+			if known {
 				return
 			}
 		}
 		trust := ""
 		if name, ok := v["RoleName"].(string); ok && name != "" {
 			role, trust = f.role(name), "AssumeRolePolicyDocument"
-			f.addTrust(role, v, path, trust)
+			if v[trust] != nil { // "aws iam get-role-policy" does not print it
+				f.within("."+trust, func() { f.addTrust(role, v[trust], trust) })
+			}
 		}
-		f.walkMembers(v, path, role, trust)
+		f.walkMembers(v, role, trust)
 	}
 }
 
 // walkMembers walks the members of object, in order, except the one named skip.
-func (f *jsonFile) walkMembers(object map[string]any, path string, role *Role, skip string) {
+func (f *jsonFile) walkMembers(object map[string]any, role *Role, skip string) {
 	for _, key := range slices.Sorted(maps.Keys(object)) {
 		if key != skip {
-			f.walk(object[key], path+"."+key, role)
+			f.within("."+key, func() { f.walk(object[key], role) })
 		}
 	}
 }
 
 // addResource reads one resource of "terraform show -json". It returns false when there is nothing special
 // about the type.
-func (f *jsonFile) addResource(resourceType, address string, values map[string]any, path string, role *Role) bool {
+func (f *jsonFile) addResource(resourceType, address string, values map[string]any, role *Role) bool {
 	text := func(key string) string { s, _ := values[key].(string); return s }
 	switch resourceType {
 	case "aws_iam_policy_document":
@@ -113,28 +132,26 @@ func (f *jsonFile) addResource(resourceType, address string, values map[string]a
 		if role.Name == "" {
 			role.Address = address // all there is to tell the role by
 		}
-		if values["assume_role_policy"] == nil {
-			f.warnUnresolved(path+".assume_role_policy", address)
-		}
-		f.addTrust(role, values, path, "assume_role_policy")
-		f.walkMembers(values, path, role, "assume_role_policy")
+		f.within(".assume_role_policy", func() { f.addTrust(role, values["assume_role_policy"], address) })
+		f.walkMembers(values, role, "assume_role_policy")
 	case "aws_iam_role_policy", "aws_iam_policy":
 		if name := text("role"); name != "" {
 			role = f.role(name)
 		}
-		raw, ok := asPolicy(values["policy"])
-		if !ok {
-			f.warnUnresolved(path+".policy", address)
-			return true
-		}
-		f.addPolicy(raw, path+".policy", role)
+		f.within(".policy", func() {
+			if raw, ok := asPolicy(values["policy"]); ok {
+				f.addPolicy(raw, role)
+			} else {
+				f.warnUnresolved(address, "")
+			}
+		})
 	case "aws_eks_pod_identity_association":
 		f.associations = append(f.associations, namedAssociation{
 			Association: Association{
 				ClusterName: text("cluster_name"), Namespace: text("namespace"), ServiceAccount: text("service_account"), Source: f.source,
 			},
-			roleName: RoleNameFromARN(text("role_arn")),
-			label:    f.source.File + "#" + path + ": " + address,
+			roleName: roleNameOf(text("role_arn")),
+			label:    f.location() + ": " + address,
 		})
 	default:
 		return false
@@ -153,32 +170,32 @@ func (f *jsonFile) role(name string) *Role {
 	return role
 }
 
-// addTrust sets the trust policy of role from a member of object.
-func (f *jsonFile) addTrust(role *Role, object map[string]any, path, member string) {
-	if object[member] == nil {
-		return
+// addTrust sets the trust policy of role. One that cannot be read, or differs from an earlier one, leaves the
+// role with an incomplete trust policy. object names the policy in a warning.
+func (f *jsonFile) addTrust(role *Role, v any, object string) {
+	trust := &Document{Name: f.location(), Incomplete: true, Source: f.source}
+	if raw, ok := asPolicy(v); ok {
+		trust = f.document(raw, true)
+	} else {
+		f.warnUnresolved(object, notPinned)
 	}
-	path += "." + member
-	raw, ok := asPolicy(object[member])
-	if !ok {
-		f.warnUnresolved(path, "AssumeRolePolicyDocument")
-		return
-	}
-	trust := f.document(raw, path)
 	switch {
 	case role.Trust == nil:
 		role.Trust = trust
+	case trust.Incomplete:
+		role.Trust.Incomplete = true
 	case !reflect.DeepEqual(role.Trust.Statements, trust.Statements):
-		f.inv.warnf("%s: role %q has more than one trust policy in this file; only the first one is used", trust.Name, role.Name)
+		role.Trust.Incomplete = true
+		f.inv.warnf("%s: role %q has more than one trust policy in this file; only the first one is used%s", trust.Name, role.Name, notPinned)
 	}
 }
 
 // addPolicy links an identity policy to role. A policy with principals is a resource policy and ignored.
-func (f *jsonFile) addPolicy(raw map[string]any, path string, role *Role) {
+func (f *jsonFile) addPolicy(raw map[string]any, role *Role) {
 	if decodePolicy(raw, f.source).hasPrincipal {
 		return
 	}
-	document := f.document(raw, path)
+	document := f.document(raw, false)
 	if role == nil {
 		f.inv.Unattached = append(f.inv.Unattached, document)
 		return
@@ -186,16 +203,16 @@ func (f *jsonFile) addPolicy(raw map[string]any, path string, role *Role) {
 	role.Policies = append(role.Policies, document)
 }
 
-func (f *jsonFile) document(raw map[string]any, path string) *Document {
+func (f *jsonFile) document(raw map[string]any, isTrust bool) *Document {
 	policy := decodePolicy(raw, f.source)
-	name := f.source.File + "#" + path
-	for _, problem := range policy.problems {
-		f.inv.warnf("%s: %s", name, problem)
+	name := f.location()
+	for _, warning := range policy.warnings(isTrust) {
+		f.inv.warnf("%s: %s", name, warning)
 	}
-	return &Document{Name: name, Statements: policy.statements, Source: f.source}
+	return policy.document(name, f.source)
 }
 
-func (f *jsonFile) warnUnresolved(path, object string) {
-	f.inv.warnf("%s#%s: %s: policy is not statically resolvable (not a policy document, or only known after apply); not audited",
-		f.source.File, path, object)
+func (f *jsonFile) warnUnresolved(object, suffix string) {
+	f.inv.warnf("%s: %s: policy is not statically resolvable (not a policy document, or only known after apply); not audited%s",
+		f.location(), object, suffix)
 }

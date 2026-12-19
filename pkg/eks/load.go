@@ -12,8 +12,8 @@ import (
 // maxFileSize is far above any real Terraform or JSON file and keeps a hostile one from exhausting memory.
 const maxFileSize = 20 << 20
 
-// Load reads the IAM roles, policies and Pod Identity associations defined in the *.tf and *.json files under
-// dir. Nothing is executed and nothing outside dir is read; what cannot be resolved statically is named in
+// Load reads the IAM roles, policies and Pod Identity associations defined in the *.tf, *.tofu and *.json files
+// under dir. Nothing is executed and nothing outside dir is read; what cannot be resolved statically is named in
 // Inventory.Warnings. Every directory is a scope of its own: names and addresses resolve only within it.
 func Load(dir string) (*Inventory, error) {
 	inv := &Inventory{}
@@ -22,7 +22,7 @@ func Load(dir string) (*Inventory, error) {
 		return nil, err
 	}
 	if len(scopes) == 0 {
-		return nil, fmt.Errorf("no *.tf or *.json files found in %s", dir)
+		return nil, fmt.Errorf("no *.tf, *.tofu or *.json files found in %s", dir)
 	}
 	for _, files := range scopes {
 		s := &scope{inv: inv}
@@ -51,7 +51,9 @@ func findFiles(dir string, inv *Inventory) ([][]string, error) {
 		case err != nil:
 			return err
 		case entry.IsDir():
-			if path != dir && strings.HasPrefix(entry.Name(), ".") {
+			// .git has no configuration, and .terraform is a cache: the providers and modules that "terraform init"
+			// downloads. Any other hidden directory may hold policies and is read.
+			if path != dir && (entry.Name() == ".git" || entry.Name() == ".terraform") {
 				return filepath.SkipDir
 			}
 		case entry.Type()&fs.ModeSymlink != 0:
@@ -76,7 +78,9 @@ func findFiles(dir string, inv *Inventory) ([][]string, error) {
 	return scopes, nil
 }
 
-func isTerraform(path string) bool { return strings.HasSuffix(path, ".tf") }
+func isTerraform(path string) bool {
+	return strings.HasSuffix(path, ".tf") || strings.HasSuffix(path, ".tofu")
+}
 
 func isJSON(path string) bool { return strings.HasSuffix(path, ".json") }
 
@@ -139,8 +143,56 @@ func (s *scope) load(files []string) error {
 			return err
 		}
 	}
+	s.mergeRoles()
 	s.linkAssociations()
 	return nil
+}
+
+// mergeRoles joins the roles of the directory that were read in parts: "aws iam" prints the trust policy and
+// the role policies with separate commands. Two trust policies, however, are two roles (say, of two accounts).
+// It is not known which of them a part without a trust policy belongs to, so it is audited under each, apart
+// from their own policies: neither trust policy and no Deny of one role may vouch for the other.
+func (s *scope) mergeRoles() {
+	var whole, parts []*Role
+	for _, role := range s.roles {
+		if role.Trust != nil || role.Name == "" {
+			whole = append(whole, role)
+		} else {
+			parts = append(parts, role)
+		}
+	}
+	s.roles = slices.Clone(whole)
+	withoutTrust := map[string]*Role{}
+	for _, part := range parts {
+		candidates := rolesNamed(whole, part.Name)
+		if len(candidates) == 0 {
+			if known := withoutTrust[part.Name]; known != nil {
+				candidates = []*Role{known}
+			}
+		}
+		switch len(candidates) {
+		case 0:
+			withoutTrust[part.Name] = part
+			s.roles = append(s.roles, part)
+		case 1:
+			candidates[0].Policies = append(candidates[0].Policies, part.Policies...)
+		default:
+			s.addAmbiguous(part, candidates)
+		}
+	}
+}
+
+func (s *scope) addAmbiguous(part *Role, candidates []*Role) {
+	if len(part.Policies) == 0 {
+		return
+	}
+	s.inv.warnf("%s: role %q is ambiguous: %d roles of this directory have that name; its policies are audited under each of them",
+		part.Source.File, part.Name, len(candidates))
+	for _, role := range candidates {
+		s.roles = append(s.roles, &Role{
+			Name: role.Name, Address: role.Address, Trust: role.Trust, Policies: part.Policies, Source: part.Source,
+		})
+	}
 }
 
 func (s *scope) linkAssociations() {
@@ -149,7 +201,7 @@ func (s *scope) linkAssociations() {
 			s.inv.warnf("%s: namespace or service_account is not statically resolvable; association ignored", a.label)
 			continue
 		}
-		roles := s.rolesNamed(a.roleName)
+		roles := rolesNamed(s.roles, a.roleName)
 		if a.Role != nil {
 			roles = []*Role{a.Role}
 		}
@@ -163,12 +215,26 @@ func (s *scope) linkAssociations() {
 	}
 }
 
-func (s *scope) rolesNamed(name string) []*Role {
-	var roles []*Role
-	for _, role := range s.roles {
+// roleNameOf returns the role name of an IAM role ARN of which the part before the role may be unknown:
+// "arn:aws:iam::${local.account}:role/team/agent". It returns "" when the name or its path is not known.
+func roleNameOf(arn string) string {
+	if isKnown(arn) {
+		return RoleNameFromARN(arn)
+	}
+	const marker = ":role/"
+	i := strings.LastIndex(arn, marker)
+	if i < 0 || !isKnown(arn[i:]) {
+		return ""
+	}
+	return arn[strings.LastIndex(arn, "/")+1:]
+}
+
+func rolesNamed(roles []*Role, name string) []*Role {
+	var named []*Role
+	for _, role := range roles {
 		if name != "" && role.Name == name {
-			roles = append(roles, role)
+			named = append(named, role)
 		}
 	}
-	return roles
+	return named
 }

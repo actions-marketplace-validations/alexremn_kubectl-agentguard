@@ -9,9 +9,10 @@ import (
 )
 
 // evaluate returns the static value of a Terraform expression in the shape encoding/json decodes to. Whatever
-// Terraform would compute (references, function calls) becomes Unknown. A template keeps its literal text
-// around the Unknown parts, because that text can matter by itself: "${local.oidc}:sub",
-// "arn:aws:iam::${var.account}:role/$${aws:PrincipalTag/kubernetes-namespace}".
+// Terraform would compute (references, function calls, conditionals, operators, iterations) becomes Unknown
+// without being computed, so the cost stays linear in the size of the file: nested for expressions alone could
+// take forever. A template keeps its literal text around the Unknown parts, because that text can matter by
+// itself: "${local.oidc}:sub", "arn:aws:iam::${var.account}:role/$${aws:PrincipalTag/kubernetes-namespace}".
 func evaluate(expr hclsyntax.Expression) any {
 	switch e := expr.(type) {
 	case *hclsyntax.ParenthesesExpr:
@@ -36,8 +37,10 @@ func evaluate(expr hclsyntax.Expression) any {
 			object[objectKey(item.KeyExpr)] = evaluate(item.ValueExpr)
 		}
 		return object
+	case *hclsyntax.LiteralValueExpr:
+		return literal(e.Val)
 	default:
-		return evaluateNative(expr)
+		return Unknown
 	}
 }
 
@@ -51,48 +54,17 @@ func objectKey(expr hclsyntax.Expression) string {
 	return scalar(evaluate(expr))
 }
 
-// evaluateNative lets HCL evaluate expr without functions and with every variable unknown.
-func evaluateNative(expr hclsyntax.Expression) any {
-	ctx := &hcl.EvalContext{Variables: map[string]cty.Value{}}
-	for _, traversal := range expr.Variables() {
-		ctx.Variables[traversal.RootName()] = cty.DynamicVal
-	}
-	value, diags := expr.Value(ctx)
-	if diags.HasErrors() {
-		return Unknown
-	}
-	return fromCty(value)
-}
-
-func fromCty(value cty.Value) any {
-	if !value.IsKnown() {
-		return Unknown
-	}
-	if value.IsNull() {
+func literal(value cty.Value) any {
+	switch {
+	case value.IsNull():
 		return nil
-	}
-	switch t := value.Type(); {
-	case t == cty.String:
+	case value.Type() == cty.String:
 		return value.AsString()
-	case t == cty.Bool:
+	case value.Type() == cty.Bool:
 		return value.True()
-	case t == cty.Number:
+	case value.Type() == cty.Number:
 		number, _ := value.AsBigFloat().Float64()
 		return number
-	case t.IsTupleType(), t.IsListType(), t.IsSetType():
-		list := make([]any, 0, value.LengthInt())
-		for it := value.ElementIterator(); it.Next(); {
-			_, item := it.Element()
-			list = append(list, fromCty(item))
-		}
-		return list
-	case t.IsObjectType(), t.IsMapType():
-		object := map[string]any{}
-		for it := value.ElementIterator(); it.Next(); {
-			key, item := it.Element()
-			object[key.AsString()] = fromCty(item)
-		}
-		return object
 	default:
 		return Unknown
 	}

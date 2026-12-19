@@ -14,8 +14,29 @@ import (
 type policyDocument struct {
 	statements   []Statement
 	added        int      // statements seen, left out or not
-	problems     []string // what was left out: a statement, or some of its actions
+	lost         []string // warnings about statements that are missing here: the document is incomplete
+	notes        []string // other warnings
 	hasPrincipal bool     // a trust or resource policy, not an identity policy
+}
+
+// notPinned ends the warnings about a trust policy that is not completely known.
+const notPinned = "; a role with this trust policy is audited as not pinned"
+
+// warnings returns what the user must know about the document. isTrust: a role uses it as its trust policy.
+func (p *policyDocument) warnings(isTrust bool) []string {
+	out := slices.Clone(p.notes)
+	for _, lost := range p.lost {
+		if isTrust {
+			lost += notPinned
+		}
+		out = append(out, lost)
+	}
+	return out
+}
+
+// document returns the decoded document under a name.
+func (p *policyDocument) document(name string, source Source) *Document {
+	return &Document{Name: name, Statements: p.statements, Incomplete: len(p.lost) > 0, Source: source}
 }
 
 // asPolicy returns v as an undecoded policy document, when v is one: an object with a Statement, or a string
@@ -56,7 +77,7 @@ func (p *policyDocument) add(raw any, source Source) {
 	p.added++
 	fields, ok := raw.(map[string]any)
 	if !ok {
-		p.problems = append(p.problems, fmt.Sprintf("statement %d: not statically known; statement not audited", p.added))
+		p.lost = append(p.lost, fmt.Sprintf("statement %d: not statically known; statement not audited", p.added))
 		return
 	}
 	statement, err := decodeStatement(fields)
@@ -66,13 +87,17 @@ func (p *policyDocument) add(raw any, source Source) {
 		label += " (" + statement.Sid + ")"
 	}
 	if err != nil {
-		p.problems = append(p.problems, fmt.Sprintf("statement %s: %v; statement not audited", label, err))
+		p.lost = append(p.lost, fmt.Sprintf("statement %s: %v; statement not audited", label, err))
 		return
 	}
 	// An unknown entry stays in Actions, where it matches no action.
 	if unknown := countUnknown(statement.Actions); unknown > 0 {
-		p.problems = append(p.problems, fmt.Sprintf("statement %s: %d of %d Action entries not statically known; not audited",
+		p.notes = append(p.notes, fmt.Sprintf("statement %s: %d of %d Action entries not statically known; not audited",
 			label, unknown, len(statement.Actions)))
+	}
+	for _, key := range possibleWildcards(&statement) {
+		p.notes = append(p.notes, fmt.Sprintf("statement %s: the StringLike value of %s is not statically known and could be a wildcard; it is accepted as a pin",
+			label, strings.ReplaceAll(key, Unknown, "(unknown)")))
 	}
 	statement.Source = source
 	p.statements = append(p.statements, statement)

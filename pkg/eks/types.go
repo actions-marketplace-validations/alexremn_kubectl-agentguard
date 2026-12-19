@@ -38,6 +38,7 @@ type Statement struct {
 type Document struct {
 	Name       string // Terraform address ("aws_iam_policy.agent", "data.aws_iam_policy_document.x") or "<file>#<json path>"
 	Statements []Statement
+	Incomplete bool // a part of the document is not in Statements, because it is not statically known or not readable
 	Source     Source
 }
 

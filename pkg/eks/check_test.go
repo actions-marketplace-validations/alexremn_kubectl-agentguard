@@ -128,6 +128,38 @@ func TestCheck_AcceptsOnlyConditionsThatRequireTheTags(t *testing.T) {
 		{name: "variable in only one of the condition values", conditions: []Condition{
 			pin("StringEquals", "iam:ResourceTag/ns", "${aws:PrincipalTag/kubernetes-namespace}", "shared"), pin("StringEquals", cluster, "c"),
 		}, missing: []string{"kubernetes-namespace"}},
+		{name: "variables with wildcards elsewhere", resources: []string{
+			"arn:aws:iam::*:role/${aws:PrincipalTag/eks-cluster-name}/${aws:PrincipalTag/kubernetes-namespace}/*",
+			"arn:aws:iam::*:role/${aws:PrincipalTag/eks-cluster-name}/${aws:PrincipalTag/kubernetes-namespace}-*",
+		}},
+		{name: "wildcard after the variable", resources: []string{"role/${aws:PrincipalTag/kubernetes-namespace}*"},
+			conditions: []Condition{pin("StringEquals", cluster, "c")}, missing: []string{"kubernetes-namespace"}},
+		{name: "unknown text before the variable", resources: []string{"role/" + Unknown + "${aws:PrincipalTag/kubernetes-namespace}"},
+			conditions: []Condition{pin("StringEquals", cluster, "c")}, missing: []string{"kubernetes-namespace"}},
+		{name: "unknown text after the variable", resources: []string{"role/${aws:PrincipalTag/kubernetes-namespace}" + Unknown},
+			conditions: []Condition{pin("StringEquals", cluster, "c")}, missing: []string{"kubernetes-namespace"}},
+		{name: "unknown text elsewhere", resources: []string{"arn:aws:iam::" + Unknown + ":role/${aws:PrincipalTag/kubernetes-namespace}/*"},
+			conditions: []Condition{pin("StringEquals", cluster, "c")}},
+		{name: "wildcard before the variable", resources: []string{"role/?${aws:PrincipalTag/kubernetes-namespace}"},
+			conditions: []Condition{pin("StringEquals", cluster, "c")}, missing: []string{"kubernetes-namespace"}},
+		{name: "wildcard at the second occurrence", resources: []string{"role/${aws:PrincipalTag/kubernetes-namespace}/*${aws:PrincipalTag/kubernetes-namespace}"},
+			conditions: []Condition{pin("StringEquals", cluster, "c")}, missing: []string{"kubernetes-namespace"}},
+		{name: "wildcard next to the variable in a condition value", conditions: []Condition{
+			pin("StringLike", "iam:ResourceTag/ns", "*${aws:PrincipalTag/kubernetes-namespace}*"), pin("StringEquals", cluster, "c"),
+		}, missing: []string{"kubernetes-namespace"}},
+		{name: "tag compared with itself", conditions: []Condition{
+			pin("StringEquals", cluster, "c"), pin("StringEquals", namespace, "${aws:principaltag/Kubernetes-Namespace}"),
+		}, missing: []string{"kubernetes-namespace"}},
+		{name: "tag compared with another tag of the same session", conditions: []Condition{
+			pin("StringLike", "aws:PrincipalTag/eks-cluster-arn", "arn:aws:eks:*:*:cluster/${aws:PrincipalTag/eks-cluster-name}"), pin("StringEquals", namespace, "n"),
+		}, missing: []string{"eks-cluster-name"}},
+		{name: "patterns with a literal start", conditions: []Condition{
+			pin("StringLike", cluster, "prod-*"), pin("StringLike", namespace, "team-a-*", "team-b?"),
+		}},
+		{name: "pattern that starts with *", conditions: []Condition{pin("StringLike", cluster, "prod-*"), pin("StringLike", namespace, "*a*")},
+			missing: []string{"kubernetes-namespace"}},
+		{name: "pattern that starts with ?", conditions: []Condition{pin("StringLike", cluster, "?rod"), pin("StringEquals", namespace, "n")},
+			missing: []string{"eks-cluster-name"}},
 		{name: "ARN pattern that matches every cluster", conditions: []Condition{
 			pin("StringLike", "aws:PrincipalTag/eks-cluster-arn", "arn:aws:eks:*:*:cluster/*"), pin("StringEquals", namespace, "n"),
 		}, missing: []string{"eks-cluster-name"}},
@@ -172,6 +204,11 @@ func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
 	}
 	pinnedPodIdentity := podIdentity(requestTag("kubernetes-namespace", "n"), requestTag("eks-cluster-name", "c"))
 	const sub = "oidc.eks.eu-west-1.amazonaws.com/id/X:sub"
+	pinnedIRSA := irsa("StringEquals", sub, "system:serviceaccount:n:a")
+	trusts := func(principalType, identifier string) Statement {
+		return Statement{Effect: "Allow", Principals: map[string][]string{principalType: {identifier}}}
+	}
+	ec2, account := trusts("Service", "ec2.amazonaws.com"), trusts("AWS", "arn:aws:iam::123456789012:root")
 	tests := []struct {
 		name  string
 		trust []Statement
@@ -181,6 +218,12 @@ func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
 		{"cluster ARN tag", []Statement{podIdentity(requestTag("kubernetes-namespace", "n"), requestTag("eks-cluster-arn", "a"))}, ""},
 		{"namespace tag only", []Statement{podIdentity(requestTag("kubernetes-namespace", "n"))}, "pod-identity"},
 		{"cluster tag only", []Statement{podIdentity(requestTag("eks-cluster-name", "c"))}, "pod-identity"},
+		{"namespace tag pattern with a literal start", []Statement{podIdentity(Condition{
+			Operator: "StringLike", Key: "aws:RequestTag/kubernetes-namespace", Values: []string{"prod-*"},
+		}, requestTag("eks-cluster-name", "c"))}, ""},
+		{"namespace tag pattern that starts with a wildcard", []Statement{podIdentity(Condition{
+			Operator: "StringLike", Key: "aws:RequestTag/kubernetes-namespace", Values: []string{"*a*"},
+		}, requestTag("eks-cluster-name", "c"))}, "pod-identity"},
 		{"wildcard namespace tag", []Statement{podIdentity(requestTag("kubernetes-namespace", "*"), requestTag("eks-cluster-name", "c"))}, "pod-identity"},
 		{"cluster ARN pattern that names the cluster", []Statement{podIdentity(
 			requestTag("kubernetes-namespace", "n"), requestTag("eks-cluster-arn", "arn:aws:eks:*:*:cluster/prod"))}, ""},
@@ -197,9 +240,40 @@ func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
 		{"audience only", []Statement{irsa("StringEquals", "oidc.eks.eu-west-1.amazonaws.com/id/X:aud", "sts.amazonaws.com")}, "irsa"},
 		{"negated subject", []Statement{irsa("StringNotEquals", sub, "system:serviceaccount:n:a")}, "irsa"},
 
-		{"other service", []Statement{{Effect: "Allow", Principals: map[string][]string{"Service": {"ec2.amazonaws.com"}}}}, "other"},
-		{"no statements", []Statement{}, "other"},
+		{"other service", []Statement{{Effect: "Allow", Principals: map[string][]string{"Service": {"ec2.amazonaws.com"}}}}, ""},
+		{"an account", []Statement{account}, ""},
+		{"everybody", []Statement{trusts("*", "*")}, "other"},
+		{"every AWS identity", []Statement{trusts("AWS", "*")}, "other"},
+		{"no statements", []Statement{}, ""},
+		{"a service that Terraform names", []Statement{trusts("Service", Unknown)}, "other"},
+		{"the EKS service with an unknown DNS suffix", []Statement{trusts("Service", "pods.eks."+Unknown)}, "other"},
+		{"EC2 with an unknown DNS suffix", []Statement{trusts("Service", "ec2."+Unknown)}, ""},
+		{"an account that Terraform names", []Statement{trusts("AWS", Unknown)}, ""},
+		{"principals that are not statically known", []Statement{trusts(Unknown, Unknown)}, "other"},
+		{"every principal except some", []Statement{{Effect: "Allow", Principals: map[string][]string{}}}, "other"},
+		{"an unknown provider with web identity", []Statement{with(trusts("Federated", Unknown), func(s *Statement) {
+			s.Actions = []string{"sts:AssumeRoleWithWebIdentity"}
+		})}, "irsa"},
+		{"an unknown provider with SAML", []Statement{with(trusts("Federated", Unknown), func(s *Statement) {
+			s.Actions = []string{"sts:AssumeRoleWithSAML"}
+		})}, ""},
+		{"an unknown provider with an unknown action", []Statement{with(trusts("Federated", Unknown), func(s *Statement) {
+			s.Actions = []string{Unknown}
+		})}, "other"},
 		{"not found", nil, "none"},
+
+		{"pinned Pod Identity and EC2", []Statement{pinnedPodIdentity, ec2}, "other"},
+		{"EC2 and pinned Pod Identity", []Statement{ec2, pinnedPodIdentity}, "other"},
+		{"pinned IRSA and an account", []Statement{pinnedIRSA, account}, "other"},
+		{"an account and pinned IRSA", []Statement{account, pinnedIRSA}, "other"},
+		{"pinned Pod Identity and pinned IRSA", []Statement{pinnedPodIdentity, pinnedIRSA}, ""},
+		{"pinned Pod Identity and a Deny", []Statement{pinnedPodIdentity, with(account, func(s *Statement) { s.Effect = "Deny" })}, ""},
+		{"an account in the pinned Pod Identity statement can choose the tags", []Statement{with(pinnedPodIdentity, func(s *Statement) {
+			s.Principals = map[string][]string{"Service": {"pods.eks.amazonaws.com"}, "AWS": {"arn:aws:iam::123456789012:root"}}
+		})}, "pod-identity"},
+
+		{"request tag compared with itself", []Statement{podIdentity(
+			requestTag("kubernetes-namespace", "${aws:requesttag/Kubernetes-Namespace}"), requestTag("eks-cluster-name", "c"))}, "pod-identity"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -216,6 +290,21 @@ func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
 				t.Errorf("trust = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestCheck_ReportsARoleWithoutEKSStatementWhenItsTrustIsIncomplete(t *testing.T) {
+	ec2 := Statement{Effect: "Allow", Principals: map[string][]string{"Service": {"ec2.amazonaws.com"}}}
+	for _, incomplete := range []bool{false, true} {
+		role := &Role{
+			Name:     "node",
+			Trust:    &Document{Statements: []Statement{ec2}, Incomplete: incomplete},
+			Policies: []*Document{{Name: "p", Statements: []Statement{allow(passRole)}}},
+		}
+
+		if got := Check(&Inventory{Roles: []*Role{role}}); (len(got) == 1) != incomplete {
+			t.Errorf("incomplete = %t: violations = %q", incomplete, summaries(got))
+		}
 	}
 }
 
