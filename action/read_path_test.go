@@ -17,7 +17,6 @@ func TestAction_RefusesToReadThroughALinkOutOfTheWorkspace(t *testing.T) {
 		{"a file below a linked directory", "paths", "linked/sub/rbac.yaml", "linked/sub/rbac.yaml"},
 		{"a linked file", "paths", "file.yaml", "file.yaml"},
 		{"a relative link to a linked file", "paths", "again.yaml", "again.yaml"},
-		{"a directory above the workspace", "paths", "..", ".."},
 		{"a linked IAM directory", "iam-dir", "linked", "linked"},
 		{"an IAM directory below a linked one", "iam-dir", "linked/sub", "linked/sub"},
 	}
@@ -41,10 +40,26 @@ func TestAction_RefusesAnAbsoluteReadPathThroughTheWorkspace(t *testing.T) {
 	for _, path := range []string{
 		filepath.Join(s.workspace, "linked"),
 		"/" + filepath.Join(s.workspace, "linked"),
-		s.runnerTemp + "/../workspace/linked",
 	} {
 		for _, input := range []string{"paths", "iam-dir"} {
 			assertRefused(t, s, s.audit(t, map[string]string{input: path}), "input "+input+" '"+path+"' leaves the workspace")
+		}
+	}
+}
+
+// The tool cleans a path as text before it opens it, the shell does not: where "missing" does not exist, the shell
+// finds nothing at missing/../linked/sub and the tool reads linked/sub.
+func TestAction_RefusesDotDotInAReadPath(t *testing.T) {
+	s, outside := newSandbox(t), t.TempDir()
+	writeFile(t, filepath.Join(outside, "sub", "rbac.yaml"), "kind: Role", 0o644)
+	writeFile(t, filepath.Join(s.workspace, "b", "rbac.yaml"), "kind: Role", 0o644)
+	writeFile(t, filepath.Join(s.workspace, "a", "rbac.yaml"), "kind: Role", 0o644)
+	symlink(t, outside, filepath.Join(s.workspace, "linked"))
+	for _, path := range []string{
+		"missing/../linked/sub", "a/../b", "../x", "..", "a/..", s.workspace + "/missing/../linked", s.runnerTemp + "/../workspace/linked",
+	} {
+		for _, input := range []string{"paths", "iam-dir"} {
+			assertRefused(t, s, s.audit(t, map[string]string{input: path}), "input "+input+" '"+path+"' must be written without '..'")
 		}
 	}
 }
@@ -66,7 +81,7 @@ func TestAction_PassesOrdinaryReadPathsOnAsGiven(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths := []string{
-		".", "deploy", "deploy/", "deploy/rbac.yaml", "inside.yaml", "missing.yaml", "dangling",
+		".", "deploy", "deploy/", "deploy/rbac.yaml", "inside.yaml", "missing.yaml", "dangling", "..hidden", "v1..v2",
 		s.workspace, rendered, filepath.Join(rendered, "all.yaml"), filepath.Join(rendered, "link.yaml"),
 	}
 	for _, iamDir := range []string{"infra", rendered} {

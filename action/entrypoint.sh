@@ -110,8 +110,11 @@ stay_in_workspace() {
 
 # check_read_path <input> <given> applies the rule to a file or directory the
 # tool will read. A path with nothing at its end is left for the tool to report.
+# That holds only without "..": the tool removes "missing/.." from a path as
+# text, so it can find something where the shell finds nothing.
 check_read_path() {
   local input="$1" given="$2" path end target dir
+  [[ "/$given/" != */../* ]] || fail "input $input '$given' must be written without '..'"
   path="$given"
   [[ "$path" == /* ]] || path="$PWD/$path"
   [[ -e "$path" ]] || return 0
