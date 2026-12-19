@@ -1,0 +1,92 @@
+name: ci
+on:
+  pull_request:
+  workflow_call:     # reusable: release.yml calls this so a release gates on tests
+  workflow_dispatch: # manual trigger from the Actions tab
+permissions:
+  contents: read
+# A new push to a pull request cancels the run it replaces; a release gate always finishes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# The jobs run the make targets of local development. NATIVE=1 uses the
+# runner's Go toolchain instead of a container.
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version: '1.26', check-latest: true }
+      - run: go build ./...
+      - run: make vet NATIVE=1
+      # Every unit test with the race detector; fails below the coverage floor.
+      - run: make cover NATIVE=1 COVER_MIN=80
+  # envtest lane: a real kube-apiserver + etcd. Catches dependency bumps
+  # (client-go, apimachinery, controller-runtime) that unit tests cannot see.
+  integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        k8s: ['1.34.1', '1.37.0'] # documented floor, newest envtest release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version: '1.26', check-latest: true }
+      - run: make test-integration NATIVE=1
+        env: { ENVTEST_K8S: '${{ matrix.k8s }}' }
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version: '1.26' }
+      - uses: golangci/golangci-lint-action@v9
+        with: { version: v2.15.0, args: --build-tags integration }
+  # shellcheck and actionlint, in the containers the Makefile pins: the runner has no actionlint.
+  lint-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: make lint-ci
+  # The Action of this checkout, with a binary built from it: the vulnerable
+  # example must fail the gate and the fixed one must pass it.
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with: { go-version: '1.26', check-latest: true }
+      - run: make build NATIVE=1
+      - name: The fixed example passes
+        id: fixed
+        uses: ./action
+        with:
+          binary: bin/kubectl-agentguard
+          paths: examples/fixed-agent.yaml
+          sarif-file: fixed.sarif
+      # continue-on-error only lets the job reach the next step, which fails
+      # it unless this step failed with the exit code of findings.
+      - name: The vulnerable example fails
+        id: vulnerable
+        continue-on-error: true
+        uses: ./action
+        with:
+          binary: bin/kubectl-agentguard
+          paths: examples/vulnerable-agent.yaml
+          sarif-file: vulnerable.sarif
+      - name: Both verdicts are the expected ones
+        env:
+          FIXED_EXIT_CODE: ${{ steps.fixed.outputs.exit-code }}
+          FIXED_SARIF: ${{ steps.fixed.outputs.sarif-file }}
+          VULNERABLE_OUTCOME: ${{ steps.vulnerable.outcome }}
+          VULNERABLE_EXIT_CODE: ${{ steps.vulnerable.outputs.exit-code }}
+          VULNERABLE_SARIF: ${{ steps.vulnerable.outputs.sarif-file }}
+        run: |
+          echo "fixed: $FIXED_EXIT_CODE; vulnerable: $VULNERABLE_OUTCOME, $VULNERABLE_EXIT_CODE"
+          [ "$FIXED_EXIT_CODE" = 0 ]
+          [ "$(jq '.runs[0].results | length' "$FIXED_SARIF")" = 0 ]
+          [ "$VULNERABLE_OUTCOME" = failure ]
+          [ "$VULNERABLE_EXIT_CODE" = 2 ]
+          [ "$(jq '.runs[0].results | length' "$VULNERABLE_SARIF")" -gt 0 ]

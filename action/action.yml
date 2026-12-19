@@ -1,0 +1,79 @@
+name: kubectl-agentguard audit
+description: Audit the Kubernetes RBAC and EKS IAM in a pull request's manifests for AI-agent blast radius, and fail the job on findings.
+author: alexremn
+
+# Inputs and contexts reach the script only through env:, never as an
+# expression inside run:, where they would become part of the script text
+# (action_yml_test.go enforces this).
+inputs:
+  paths:
+    description: Manifest files or directories to audit, one per line. A directory is read recursively (*.yaml, *.yml, *.json). Render Helm charts first.
+    required: true
+  iam-dir:
+    description: Directory of Terraform or JSON IAM policies to audit together with the manifests.
+    required: false
+    default: ''
+  namespace:
+    description: Audit only this namespace. Objects without metadata.namespace are placed in it.
+    required: false
+    default: ''
+  fail-on:
+    description: "Lowest severity that fails the job: low, medium, high or critical."
+    required: false
+    default: low
+  all-subjects:
+    description: "'true' audits every subject in the manifests except Kubernetes' built-in identities, 'false' only those whose name, namespace, labels or workloads look like an agent or automation. Ignored when agent-label is set."
+    required: false
+    default: 'true'
+  agent-label:
+    description: Label selector of the ServiceAccounts to audit, matched on their own labels and on those of their workloads, such as app.kubernetes.io/component=agent. When set, it wins and all-subjects is ignored.
+    required: false
+    default: ''
+  sarif-file:
+    description: Where to write the SARIF result, relative to the workspace. An existing file is replaced.
+    required: false
+    default: agentguard.sarif
+  version:
+    description: Release to install, such as v0.1.0. The default is the ref the action is used at, so set it when that is a branch or a commit.
+    required: false
+    default: ${{ github.action_ref }}
+  binary:
+    description: Path of an existing kubectl-agentguard binary; skips the download.
+    required: false
+    default: ''
+  token:
+    description: Token for the release download. The audit itself does not get it.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: Exit code of the audit (0 clean, 2 findings at or above fail-on, 1 the audit failed). Empty when no audit ran.
+    value: ${{ steps.audit.outputs.exit-code }}
+  sarif-file:
+    description: Path of the SARIF result. Empty when the audit failed.
+    value: ${{ steps.audit.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Audit the manifests
+      id: audit
+      shell: bash
+      env:
+        AGENTGUARD_PATHS: ${{ inputs.paths }}
+        AGENTGUARD_IAM_DIR: ${{ inputs.iam-dir }}
+        AGENTGUARD_NAMESPACE: ${{ inputs.namespace }}
+        AGENTGUARD_FAIL_ON: ${{ inputs.fail-on }}
+        AGENTGUARD_ALL_SUBJECTS: ${{ inputs.all-subjects }}
+        AGENTGUARD_AGENT_LABEL: ${{ inputs.agent-label }}
+        AGENTGUARD_SARIF_FILE: ${{ inputs.sarif-file }}
+        AGENTGUARD_VERSION: ${{ inputs.version }}
+        AGENTGUARD_BINARY: ${{ inputs.binary }}
+        # github.action_repository is empty for a local action (uses: ./action).
+        AGENTGUARD_REPOSITORY: ${{ github.action_repository || github.repository }}
+        # The host that receives the token: from the github context, which no
+        # step of the job can change, unlike its GITHUB_* environment.
+        AGENTGUARD_SERVER_URL: ${{ github.server_url }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: bash "$GITHUB_ACTION_PATH/entrypoint.sh"

@@ -1,0 +1,18 @@
+name: krew
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  krew:
+    # krew-index takes only plugins with public releases, so nothing is
+    # submitted while the repository is private.
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Reads .krew.yaml, fills version + per-archive sha256 from the published
+      # release, and opens a PR to kubernetes-sigs/krew-index. No fork or extra
+      # token required.
+      - uses: rajatjindal/krew-release-bot@v0.0.51

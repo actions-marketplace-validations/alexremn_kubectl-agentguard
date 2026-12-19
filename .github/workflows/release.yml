@@ -1,0 +1,48 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  # Gate the release on the full CI suite by calling the reusable ci workflow.
+  # release runs only if this passes.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    # A tag on the private repository publishes nothing: no release, no cask in
+    # the public tap. It starts working by itself once the repository is public.
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26'
+          # Ship with the newest 1.26.x patch (stdlib security fixes), not
+          # whatever version the runner happens to cache.
+          check-latest: true
+      - name: Generate third-party licenses
+        run: make third-party-licenses NATIVE=1
+      - uses: sigstore/cosign-installer@v4.1.4
+      - uses: anchore/sbom-action/download-syft@v0.24.4
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: '~> v2'
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Lets GoReleaser push the Homebrew cask to alexremn/homebrew-tap.
+          # (krew is handled separately by krew.yml on release publish.)
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: ./dist/checksums.txt
