@@ -11,6 +11,7 @@ ACTIONLINT_IMAGE ?= rhysd/actionlint:1.7.12
 GORELEASER_IMAGE ?= goreleaser/goreleaser:v2.20.6
 PYTHON_IMAGE     ?= python:3.13-alpine
 GO_LICENSES      ?= github.com/google/go-licenses/v2@v2.0.1
+GOVULNCHECK      ?= golang.org/x/vuln/cmd/govulncheck@v1.11.0
 JSONSCHEMA       ?= jsonschema==4.26.0
 
 # Hashes are cut to a fixed 12 digits: git's default abbreviation grows with
@@ -63,7 +64,8 @@ GORELEASER  := $(DOCKER_RO) $(GORELEASER_IMAGE)
 endif
 
 .PHONY: check build build-linux test cover vet fmt fmt-check lint lint-integration \
-	test-integration lint-ci release-check e2e sarif-check tidy third-party-licenses clean
+	test-integration lint-ci vuln tidy-check release-check release-dry-run e2e sarif-check tidy \
+	third-party-licenses clean
 
 # The gate for every commit.
 check: fmt-check vet lint lint-integration test lint-ci
@@ -124,6 +126,19 @@ lint-ci:
 release-check:
 	$(GORELEASER) check .goreleaser.yaml
 
+# Archives, SBOMs, checksums and the Homebrew cask in dist/, as a release
+# builds them. Nothing is signed or published. Always in the container. git
+# refuses a checkout of another user, which is what a CI runner mounts.
+release-dry-run: third-party-licenses
+	docker run --rm -v "$(CURDIR)":/src -w /src -e HOMEBREW_TAP_GITHUB_TOKEN=unused \
+		-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+		$(GORELEASER_IMAGE) release --snapshot --clean --skip=sign
+	cd dist && shasum -a 256 -c checksums.txt
+
+# Known vulnerabilities in the code paths the tool uses.
+vuln:
+	$(GO_RUN) go run $(GOVULNCHECK) ./...
+
 # End-to-end run of the built binary on the examples; the script gets its path as the first argument.
 e2e: build-linux
 	$(GO_RUN) bash test/e2e.sh bin/$(BINARY)-linux
@@ -157,6 +172,9 @@ sarif-check:
 
 tidy:
 	$(GO_RUN) go mod tidy
+
+tidy-check:
+	$(GO_RUN) go mod tidy -diff
 
 third-party-licenses:
 	$(GO_RUN) sh -c 'go run $(GO_LICENSES) report ./cmd/$(BINARY) > THIRD_PARTY_LICENSES'

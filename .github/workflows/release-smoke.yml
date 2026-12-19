@@ -1,0 +1,24 @@
+name: release-smoke
+# Uses the published Action as another repository does: at a release tag and
+# without a version input, so it downloads and verifies the release of its own
+# ref. Dependabot moves the tag to each new release. Run it after a release.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: alexremn/kubectl-agentguard/action@v0.1.0
+        with:
+          paths: examples/fixed-agent.yaml
+          strict: 'true'
