@@ -46,8 +46,9 @@ func groupKind(apiVersion, kind string) schema.GroupKind {
 }
 
 // loadObject adds the object in raw to the snapshot, or the items of a list. Anything that is not an object
-// of a kind the audit reads is ignored. inherited is the type of list items that state none themselves.
-func (l *loader) loadObject(raw []byte, inherited metav1.TypeMeta, source Source) error {
+// of a kind the audit reads is ignored. inherited is the type of list items that state none themselves, and depth
+// the number of lists around the object.
+func (l *loader) loadObject(raw []byte, inherited metav1.TypeMeta, depth int, source Source) error {
 	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
 		return nil
 	}
@@ -61,11 +62,14 @@ func (l *loader) loadObject(raw []byte, inherited metav1.TypeMeta, source Source
 		return nil
 	}
 	if itemKind, ok := strings.CutSuffix(kind, "List"); ok && fields["items"] != nil {
+		if depth == maxListDepth {
+			return fmt.Errorf("lists are nested more than %d deep", maxListDepth)
+		}
 		itemType := metav1.TypeMeta{APIVersion: apiVersion, Kind: itemKind}
 		if itemKind == "" { // a plain List mixes kinds
 			itemType = metav1.TypeMeta{}
 		}
-		return l.loadItems(kind, fields["items"], itemType, source)
+		return l.loadItems(kind, fields["items"], itemType, depth+1, source)
 	}
 	gk := groupKind(apiVersion, kind)
 	newObject, isWorkload := workloadKinds[gk]
@@ -85,15 +89,13 @@ func (l *loader) loadObject(raw []byte, inherited metav1.TypeMeta, source Source
 	return l.addObject(kind, obj, source)
 }
 
-// ponytail: every nesting level of lists decodes what it contains again, so thousands of nested lists in a large
-// file are slow; walking one generic decode of the document would replace it.
-func (l *loader) loadItems(kind string, raw json.RawMessage, itemType metav1.TypeMeta, source Source) error {
+func (l *loader) loadItems(kind string, raw json.RawMessage, itemType metav1.TypeMeta, depth int, source Source) error {
 	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
 		return fmt.Errorf("items of %s: %w", kind, err)
 	}
 	for i, item := range items {
-		if err := l.loadObject(item, itemType, source); err != nil {
+		if err := l.loadObject(item, itemType, depth, source); err != nil {
 			return fmt.Errorf("items[%d]: %w", i, err)
 		}
 	}
@@ -120,7 +122,9 @@ func (l *loader) addObject(kind string, obj metav1.Object, source Source) error 
 	default:
 		if obj.GetNamespace() == "" {
 			obj.SetNamespace(cmp.Or(l.defaultNamespace, corev1.NamespaceDefault))
-			l.unnamespaced++
+			if l.defaultNamespace == "" {
+				l.unnamespaced++
+			}
 		}
 	}
 	l.add(obj)

@@ -15,9 +15,10 @@ import (
 )
 
 const (
-	maxFileSize = 20 << 20
-	stdinPath   = "-"
-	stdinName   = "<stdin>"
+	maxFileSize  = 20 << 20
+	maxListDepth = 8 // kubectl nests List objects one deep; every level decodes what it contains again
+	stdinPath    = "-"
+	stdinName    = "<stdin>"
 )
 
 // LoadFiles reads the RBAC objects, ServiceAccounts and workloads defined in paths: manifest files,
@@ -58,19 +59,15 @@ type loader struct {
 	read             map[string]bool // inputs already read: overlapping paths must not double the objects
 
 	recognised   int      // objects of a kind the audit reads
-	unnamespaced int      // namespaced ones without a namespace
-	symlinks     []string // found in directories and not followed
+	unnamespaced int      // namespaced ones without a namespace, when the caller chose no default
+	symlinks     []string // not followed, though a manifest could be behind them
 }
 
 func (l *loader) warnings() []string {
 	var warnings []string
 	if l.unnamespaced > 0 {
-		namespace, hint := l.defaultNamespace, ""
-		if namespace == "" {
-			namespace, hint = metav1.NamespaceDefault, " (set -n to choose)"
-		}
-		warnings = append(warnings, fmt.Sprintf("%s no metadata.namespace: assumed %q%s",
-			count(l.unnamespaced, "namespaced object has", "namespaced objects have"), namespace, hint))
+		warnings = append(warnings, fmt.Sprintf("%s no metadata.namespace: assumed %q (set -n to choose)",
+			count(l.unnamespaced, "namespaced object has", "namespaced objects have"), metav1.NamespaceDefault))
 	}
 	if len(l.symlinks) > 0 {
 		warnings = append(warnings, fmt.Sprintf("%s not followed (first: %s)",
@@ -94,11 +91,24 @@ func (l *loader) loadStdin(stdin io.Reader) error {
 	return l.loadFile(stdinName, false, stdin)
 }
 
-// loadPath loads a path the user named. If it is a symbolic link, its target is what they asked for.
+// loadPath loads a path the user named. In CI the user fixes the name but a pull request decides what is there, so a
+// symbolic link to a file or directory is refused: it could lead anywhere on the machine. A link to anything else is
+// read: the shell's <(command) is a link to a pipe on Linux. Links among the parent directories are fine.
 func (l *loader) loadPath(path string) error {
-	info, err := os.Stat(path)
+	if path != "" { // Clean would turn it into the working directory
+		path = filepath.Clean(path) // Lstat follows a link that is written with a trailing slash
+	}
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		if info, err = os.Stat(path); err != nil {
+			return err
+		}
+		if info.IsDir() || info.Mode().IsRegular() {
+			return fmt.Errorf("%s is a symbolic link: symbolic links are not followed, pass its target instead", path)
+		}
 	}
 	if info.IsDir() {
 		return l.loadDir(path)
@@ -119,20 +129,36 @@ func (l *loader) loadDir(dir string) error {
 		case err != nil:
 			return fmt.Errorf("%s: %w", path, err)
 		case entry.IsDir():
-			if name != "." && strings.HasPrefix(entry.Name(), ".") {
+			// Git's own store: git refuses to track anything in it, so a pull request cannot put manifests there.
+			// Other hidden directories are read, as "kubectl apply -R" does.
+			if name != "." && entry.Name() == ".git" {
 				return fs.SkipDir
 			}
 			return nil
 		case entry.Type()&fs.ModeSymlink != 0:
-			if link := l.displayName(path); !slices.Contains(l.symlinks, link) {
+			if link := l.displayName(path); couldHideManifest(path) && !slices.Contains(l.symlinks, link) {
 				l.symlinks = append(l.symlinks, link)
 			}
 			return nil
-		case !entry.Type().IsRegular() || !slices.Contains([]string{".yaml", ".yml", ".json"}, filepath.Ext(name)):
+		case !entry.Type().IsRegular() || !isManifestName(name):
 			return nil
 		}
 		return l.openFile(path, func() (*os.File, error) { return root.Open(filepath.FromSlash(name)) })
 	})
+}
+
+func isManifestName(name string) bool {
+	return slices.Contains([]string{".yaml", ".yml", ".json"}, filepath.Ext(name))
+}
+
+// couldHideManifest reports whether the walk would have read something at link, had it not been a symbolic link.
+// It looks at what kind of thing the link leads to, never at the content.
+func couldHideManifest(link string) bool {
+	if isManifestName(link) {
+		return true
+	}
+	info, err := os.Stat(link)
+	return err == nil && info.IsDir()
 }
 
 func (l *loader) openFile(path string, open func() (*os.File, error)) error {
@@ -179,7 +205,7 @@ func (l *loader) loadFile(name string, isJSON bool, r io.Reader) error {
 			}
 			return fmt.Errorf("%s:%d: %w%s", name, doc.line, err, hint)
 		}
-		if err := l.loadObject(raw, metav1.TypeMeta{}, Source{File: name, Line: doc.line}); err != nil {
+		if err := l.loadObject(raw, metav1.TypeMeta{}, 0, Source{File: name, Line: doc.line}); err != nil {
 			return fmt.Errorf("%s:%d: %w", name, doc.line, err)
 		}
 	}

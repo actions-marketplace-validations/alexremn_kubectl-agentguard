@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -183,15 +184,36 @@ func TestLoadFiles_FlattensLists(t *testing.T) {
 	}
 }
 
+// nestedLists returns a Role inside depth List objects.
+func nestedLists(depth int) string {
+	return strings.Repeat(`{"apiVersion": "v1", "kind": "List", "items": [`, depth) +
+		`{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "deep", "namespace": "agents"}}` +
+		strings.Repeat("]}", depth)
+}
+
+func TestLoadFiles_LimitsTheNestingOfLists(t *testing.T) {
+	wantRefs(t, mustLoadStdin(t, nestedLists(8)), "Role/agents/deep")
+
+	for _, depth := range []int{9, 4900} {
+		path := writeFile(t, "deep.json", nestedLists(depth))
+		start := time.Now()
+		_, err := LoadFiles([]string{path}, nil, "")
+		wantError(t, err, "deep.json:1: ", "nested more than 8 deep")
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("rejecting %d nested lists took %s", depth, elapsed)
+		}
+	}
+}
+
 func TestLoadFiles_RejectsAListWhoseItemsAreNotAnArray(t *testing.T) {
 	_, err := LoadFiles([]string{"-"}, strings.NewReader("apiVersion: v1\nkind: List\nitems: {a: b}\n"), "")
 	wantError(t, err, "<stdin>:1: ", "List", "items")
 }
 
-func TestLoadFiles_WalksDirectoriesWithoutDotDirectoriesAndForeignFiles(t *testing.T) {
+func TestLoadFiles_WalksDirectoriesIncludingHiddenOnesAndIgnoresForeignFiles(t *testing.T) {
 	snap := mustLoadFiles(t, "", "testdata/tree")
 
-	wantRefs(t, snap, "ServiceAccount/agents/agent", "Role/agents/reader")
+	wantRefs(t, snap, "ServiceAccount/agents/agent", "Role/agents/hidden", "Role/agents/reader")
 	if got, want := snap.Sources[ObjectRef{"Role", "agents", "reader"}].File, "testdata/tree/rbac/nested/role.yaml"; got != want {
 		t.Errorf("file = %q, want %q", got, want)
 	}
@@ -200,38 +222,113 @@ func TestLoadFiles_WalksDirectoriesWithoutDotDirectoriesAndForeignFiles(t *testi
 	}
 }
 
-func TestLoadFiles_ReadsADotDirectoryThatIsNamedExplicitly(t *testing.T) {
-	wantRefs(t, mustLoadFiles(t, "", "testdata/tree/.hidden"), "Role/agents/hidden")
+func TestLoadFiles_SkipsGitDirectories(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"real.yaml", ".git/top.yaml", "sub/.git/nested.yaml"} {
+		path := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(role(strings.TrimSuffix(filepath.Base(name), ".yaml"))), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantRefs(t, mustLoadFiles(t, "", dir), "Role/agents/real")
 }
 
-func TestLoadFiles_DoesNotFollowSymlinksInDirectoriesAndSaysSo(t *testing.T) {
+func TestLoadFiles_RefusesAPathThatIsASymlink(t *testing.T) {
+	target := writeFile(t, "role.yaml", role("real"))
+	dir := t.TempDir()
+	fileLink, dirLink := filepath.Join(dir, "link.yaml"), filepath.Join(dir, "link")
+	for link, target := range map[string]string{fileLink: target, dirLink: filepath.Dir(target)} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{fileLink, dirLink, dirLink + "/", dirLink + "/."} {
+		_, err := LoadFiles([]string{path}, nil, "")
+		wantError(t, err, strings.TrimRight(path, "/."), "symbolic links are not followed")
+	}
+
+	wantRefs(t, mustLoadFiles(t, "", filepath.Join(dirLink, "role.yaml")), "Role/agents/real")
+}
+
+func TestLoadFiles_FailsOnADanglingSymlink(t *testing.T) {
+	link := filepath.Join(t.TempDir(), "link.yaml")
+	if err := os.Symlink("nowhere", link); err != nil {
+		t.Fatal(err)
+	}
+	_, err := LoadFiles([]string{link}, nil, "")
+	wantError(t, err, link, "no such file")
+}
+
+// An unset variable in a script must not silently mean the working directory.
+func TestLoadFiles_FailsOnAnEmptyPath(t *testing.T) {
+	_, err := LoadFiles([]string{""}, nil, "")
+	wantError(t, err, "no such file")
+}
+
+func TestLoadFiles_NeverFollowsSymlinksInDirectoriesAndWarnsWhenOneCouldHideAManifest(t *testing.T) {
 	outside := writeFile(t, "outside.yaml", role("outside"))
+	tests := []struct {
+		name, link, target string
+		warned             bool
+	}{
+		{"a manifest outside", "link.yaml", outside, true},
+		{"a manifest in the directory", "link.yml", "real.yaml", true},
+		{"a dangling manifest", "link.json", "nowhere", true},
+		{"a directory outside", "link", filepath.Dir(outside), true},
+		{"a directory in the directory", "link", ".", true},
+		{"a manifest under another name", "link.txt", outside, false},
+		{"a file that is no manifest", "CLAUDE.md", "AGENTS.md", false},
+		{"a dangling link that is no manifest", "link", "nowhere", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for name, content := range map[string]string{"real.yaml": role("real"), "AGENTS.md": "# notes"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link := filepath.Join(dir, tt.link)
+			if err := os.Symlink(tt.target, link); err != nil {
+				t.Fatal(err)
+			}
+
+			snap := mustLoadFiles(t, "", dir, dir)
+
+			wantRefs(t, snap, "Role/agents/real")
+			var want []string
+			if tt.warned {
+				want = []string{"1 symbolic link was not followed (first: " + filepath.ToSlash(link) + ")"}
+			}
+			if !slices.Equal(snap.Warnings, want) {
+				t.Errorf("Warnings = %q\nwant       %q", snap.Warnings, want)
+			}
+		})
+	}
+}
+
+func TestLoadFiles_CountsTheSymlinksItDidNotFollow(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "real.yaml"), []byte(role("real")), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for link, target := range map[string]string{
-		"file.yaml": outside,
-		"dir":       filepath.Dir(outside),
-		"self.yaml": "real.yaml",
-	} {
-		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+	for _, name := range []string{"b.yaml", "a.yaml"} {
+		if err := os.Symlink("real.yaml", filepath.Join(dir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	snap := mustLoadFiles(t, "", dir, dir)
-
-	wantRefs(t, snap, "Role/agents/real")
-	want := []string{"3 symbolic links were not followed (first: " + filepath.ToSlash(filepath.Join(dir, "dir")) + ")"}
-	if !slices.Equal(snap.Warnings, want) {
-		t.Errorf("Warnings = %q\nwant       %q", snap.Warnings, want)
+	want := []string{"2 symbolic links were not followed (first: " + filepath.ToSlash(filepath.Join(dir, "a.yaml")) + ")"}
+	if got := mustLoadFiles(t, "", dir).Warnings; !slices.Equal(got, want) {
+		t.Errorf("Warnings = %q\nwant       %q", got, want)
 	}
 }
 
 func TestLoadFiles_ReadsAFileOnceWhenPathsOverlap(t *testing.T) {
 	snap := mustLoadFiles(t, "", "testdata/tree", "testdata/tree/rbac/sa.yml", "./testdata/tree/rbac")
-	wantRefs(t, snap, "ServiceAccount/agents/agent", "Role/agents/reader")
+	wantRefs(t, snap, "ServiceAccount/agents/agent", "Role/agents/hidden", "Role/agents/reader")
 }
 
 func TestLoadFiles_FileIsRelativeUnderTheWorkingDirectoryElseAbsolute(t *testing.T) {
@@ -332,9 +429,12 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: d, namespace: cluster-scoped-objects-have-none}
 `
-	tests := []struct{ defaultNamespace, namespace, warning string }{
-		{"", "default", `2 namespaced objects have no metadata.namespace: assumed "default" (set -n to choose)`},
-		{"agents", "agents", `2 namespaced objects have no metadata.namespace: assumed "agents"`},
+	tests := []struct {
+		defaultNamespace, namespace string
+		warnings                    []string
+	}{
+		{"", "default", []string{`2 namespaced objects have no metadata.namespace: assumed "default" (set -n to choose)`}},
+		{"agents", "agents", nil}, // the caller chose: nothing is assumed
 	}
 	for _, tt := range tests {
 		t.Run(tt.namespace, func(t *testing.T) {
@@ -343,8 +443,8 @@ metadata: {name: d, namespace: cluster-scoped-objects-have-none}
 				t.Fatal(err)
 			}
 			wantRefs(t, snap, "ServiceAccount/"+tt.namespace+"/a", "ServiceAccount/set/c", "ClusterRole/d", "Pod/"+tt.namespace+"/b")
-			if want := []string{tt.warning}; !slices.Equal(snap.Warnings, want) {
-				t.Errorf("Warnings = %q, want %q", snap.Warnings, want)
+			if !slices.Equal(snap.Warnings, tt.warnings) {
+				t.Errorf("Warnings = %q, want %q", snap.Warnings, tt.warnings)
 			}
 			if _, ok := snap.Sources[ObjectRef{"Pod", tt.namespace, "b"}]; !ok {
 				t.Errorf("Sources = %v, want the pod under its assumed namespace", snap.Sources)
@@ -412,6 +512,38 @@ func TestLoadFiles_RejectsOversizedInput(t *testing.T) {
 
 	_, err = LoadFiles([]string{"-"}, bytes.NewReader(bytes.Repeat([]byte("#"), 20<<20+1)), "")
 	wantError(t, err, "<stdin>", "20 MiB")
+}
+
+// The YAML parser returns the first document of its input and says nothing about the rest. It also ends lines at
+// three characters that other tools treat as text.
+func TestLoadFiles_NeverDropsContentSilently(t *testing.T) {
+	const account = "apiVersion: v1\nkind: ServiceAccount\nmetadata: {name: a, namespace: agents}"
+	const jsonRole = `{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": {"name": "r", "namespace": "agents"}}`
+	rejected := map[string]string{
+		"JSON objects without a separator": jsonRole + "\n" + jsonRole + "\n",
+		"YAML after a JSON object":         jsonRole + "\n" + role("r"),
+	}
+	for name, lineBreak := range map[string]string{"U+0085": "\u0085", "U+2028": "\u2028", "U+2029": "\u2029"} {
+		rejected["document after "+name] = account + lineBreak + "---\n" + role("hidden")
+		rejected["separator followed by "+name] = account + "\n---" + lineBreak + role("hidden")
+
+		t.Run("comment ended by "+name, func(t *testing.T) {
+			hidden := "# note" + lineBreak + strings.ReplaceAll(role("hidden"), "\n", lineBreak)
+			for _, separator := range []string{"---\n", "--- "} {
+				snap := mustLoadStdin(t, account+"\n"+separator+hidden)
+				wantRefs(t, snap, "ServiceAccount/agents/a", "Role/agents/hidden")
+			}
+		})
+		t.Run("text with "+name, func(t *testing.T) {
+			wantRefs(t, mustLoadStdin(t, role("r")+"# one"+lineBreak+"# two\n"), "Role/agents/r")
+		})
+	}
+	for name, manifest := range rejected {
+		t.Run(name, func(t *testing.T) {
+			_, err := LoadFiles([]string{"-"}, strings.NewReader(manifest), "")
+			wantError(t, err, "<stdin>:1: ", "more content after the end of the document", "U+2028")
+		})
+	}
 }
 
 // A parser without a depth limit would exhaust the stack, which Go cannot recover from.

@@ -9,9 +9,16 @@ import (
 	"unicode/utf8"
 
 	"sigs.k8s.io/yaml"
+	yamlparser "sigs.k8s.io/yaml/goyaml.v2"
 )
 
 const helmHint = ` (this looks like an unrendered Helm template: render it first with "helm template")`
+
+// unicodeBreaks end a line, and so a comment or a document, for the YAML parser but not for splitDocuments.
+const unicodeBreaks = "\u0085\u2028\u2029"
+
+var errMoreContent = errors.New(`more content after the end of the document: separate documents with a "---" line ` +
+	"(note that YAML also ends a line at U+0085, U+2028 and U+2029)")
 
 // document is one YAML document of a file, from its first content line on.
 type document struct {
@@ -64,7 +71,11 @@ func cutMarker(line []byte) (rest []byte, ok bool) {
 func isSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' }
 
 // isContent reports whether a line outside a document starts one: it is not blank, a comment or a directive.
+// A line that the parser would break up can hold more than its start shows, so the parser gets to see it.
 func isContent(line []byte) bool {
+	if bytes.ContainsAny(line, unicodeBreaks) {
+		return true
+	}
 	trimmed := bytes.TrimSpace(line)
 	return len(trimmed) > 0 && trimmed[0] != '#' && line[0] != '%'
 }
@@ -73,7 +84,7 @@ func isContent(line []byte) bool {
 func yamlToJSON(doc document) ([]byte, error) {
 	raw, err := yaml.YAMLToJSONStrict(doc.text)
 	if err == nil {
-		return raw, nil
+		return raw, checkSingleDocument(doc.text)
 	}
 	// The parser counts lines from the start of its input: parse again at the document's place in the file.
 	padded := append(bytes.Repeat([]byte("\n"), doc.line-1), doc.text...)
@@ -82,6 +93,26 @@ func yamlToJSON(doc document) ([]byte, error) {
 	}
 	return nil, err
 }
+
+// checkSingleDocument returns an error if text holds more than the one document that YAMLToJSONStrict reads: the rest
+// would be dropped without a word. text is known to start with a valid document. The package goyaml.v2 is the very
+// parser behind YAMLToJSONStrict; any other could see the end of the document elsewhere.
+func checkSingleDocument(text []byte) error {
+	dec := yamlparser.NewDecoder(bytes.NewReader(text))
+	if err := dec.Decode(&discard{}); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if err := dec.Decode(&discard{}); !errors.Is(err, io.EOF) {
+		return errMoreContent
+	}
+	return nil
+}
+
+// discard accepts any YAML value and keeps nothing.
+type discard struct{}
+
+// UnmarshalYAML implements the Unmarshaler interface of the YAML parser.
+func (*discard) UnmarshalYAML(func(any) error) error { return nil }
 
 // jsonDocument returns the content of a JSON file as one document, or none if the file is blank.
 func jsonDocument(data []byte) []document {
