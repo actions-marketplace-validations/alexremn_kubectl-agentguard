@@ -448,6 +448,31 @@ func TestLoad_DoesNotFollowSymlinks(t *testing.T) {
 	}
 }
 
+func TestLoad_RefusesASymlinkHoweverItsPathIsWritten(t *testing.T) {
+	dir := writeFiles(t, map[string]string{"policy.json": passRoleJSON})
+	link := filepath.Join(t.TempDir(), "l")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, path := range []string{link, link + "/", link + "/."} {
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "symlinks are not followed") {
+			t.Errorf("Load(%q) error = %v, want a refusal", path, err)
+		}
+	}
+	if inv := mustLoad(t, dir+"/"); len(inv.Unattached) != 1 {
+		t.Errorf("got %d policies from a directory written with a trailing slash, want 1", len(inv.Unattached))
+	}
+}
+
+func TestLoad_DoesNotTakeAnEmptyPathForTheWorkingDirectory(t *testing.T) {
+	t.Chdir(writeFiles(t, map[string]string{"policy.json": passRoleJSON}))
+
+	if _, err := Load(""); err == nil {
+		t.Error("Load of an empty path succeeded")
+	}
+}
+
 func TestLoad_WarnsThatTerraformJSONSyntaxIsNotRead(t *testing.T) {
 	inv := mustLoad(t, writeFiles(t, map[string]string{"main.tf.json": `{"resource": {}}`, "main.tofu.json": "{}"}))
 

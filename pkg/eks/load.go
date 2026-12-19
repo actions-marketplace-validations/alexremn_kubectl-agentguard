@@ -38,6 +38,9 @@ func Load(dir string) (*Inventory, error) {
 
 // findFiles returns the files to read, grouped by directory, in lexical order.
 func findFiles(dir string, inv *Inventory) ([][]string, error) {
+	if dir != "" { // Clean would make it the working directory
+		dir = filepath.Clean(dir) // Lstat follows a link that is written with a trailing slash
+	}
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return nil, fmt.Errorf("reading IAM files: %w", err)
