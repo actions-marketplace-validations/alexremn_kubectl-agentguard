@@ -1,6 +1,7 @@
 package kube
 
 import (
+	"maps"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -47,5 +48,24 @@ func TestNewWorkload_TheVolumeOfTheAPIServerIsNoChoiceOfThePod(t *testing.T) {
 	}
 	if !w.ProjectsToken {
 		t.Error("ProjectsToken = false: the volume has a token, whoever added it")
+	}
+}
+
+// A manifest can claim any owner, so what stands for the pod must keep the token of the pod.
+func TestCollapse_KeepsTheTokenOfADroppedPodOnItsOwner(t *testing.T) {
+	ref := func(kind string) ObjectRef { return ObjectRef{Kind: kind, Namespace: "agents", Name: "web"} }
+	workloads := []ownedWorkload{
+		{Workload: Workload{Ref: ref("Pod"), ServiceAccount: "web", ProjectsToken: true}, owner: ref("ReplicaSet")},
+		{Workload: Workload{Ref: ref("ReplicaSet"), ServiceAccount: "web"}, owner: ref("Deployment")},
+		{Workload: Workload{Ref: ref("Deployment"), ServiceAccount: "web"}},
+		{Workload: Workload{Ref: ref("Job"), ServiceAccount: "web"}},
+	}
+	kept, _ := collapse(workloads)
+	got := map[string]bool{}
+	for _, w := range kept {
+		got[w.Ref.Kind] = w.ProjectsToken
+	}
+	if want := map[string]bool{"Deployment": true, "Job": false}; !maps.Equal(got, want) {
+		t.Errorf("ProjectsToken of the kept workloads = %v, want %v", got, want)
 	}
 }

@@ -142,7 +142,8 @@ type identity struct {
 // "Runs like it" means the same ServiceAccount and Automount: the only workload fields the verdict of a rule
 // (AG008) depends on. Labels and SecretNames are left out on purpose. The labels of a genuine child are a superset
 // of its template's (pod-template-hash), so comparing them would stop real children from collapsing, and both
-// fields only feed subject selection and the scoping of secrets.
+// fields only feed subject selection and the scoping of secrets. ProjectsToken cannot be compared either, as the API
+// server adds a token volume to live pods: the kept workload takes it over from what it stands for.
 func collapse(workloads []ownedWorkload) (kept []Workload, dropped []ObjectRef) {
 	loaded := make(map[identity]bool, len(workloads))
 	for i := range workloads {
@@ -158,18 +159,31 @@ func collapse(workloads []ownedWorkload) (kept []Workload, dropped []ObjectRef) 
 			queue = append(queue, self)
 		}
 	}
-	hasRoot := map[identity]bool{}
+	rootOf := map[identity]identity{}
+	for _, root := range queue {
+		rootOf[root] = root
+	}
 	for len(queue) > 0 {
 		next := queue[0]
 		queue = queue[1:]
-		if !hasRoot[next] {
-			hasRoot[next] = true
-			queue = append(queue, owned[next]...)
+		for _, child := range owned[next] {
+			if _, seen := rootOf[child]; !seen {
+				rootOf[child] = rootOf[next]
+				queue = append(queue, child)
+			}
+		}
+	}
+	projectsToken := map[identity]bool{} // by root
+	for i := range workloads {
+		if root, isDropped := rootOf[workloads[i].ownerIdentity()]; isDropped && workloads[i].ProjectsToken {
+			projectsToken[root] = true
 		}
 	}
 	isKept := map[ObjectRef]bool{}
 	for i := range workloads {
-		if w := &workloads[i]; !hasRoot[w.ownerIdentity()] {
+		w := workloads[i]
+		if _, isDropped := rootOf[w.ownerIdentity()]; !isDropped {
+			w.ProjectsToken = w.ProjectsToken || projectsToken[w.identity()]
 			kept = append(kept, w.Workload)
 			isKept[w.Ref] = true
 		}
