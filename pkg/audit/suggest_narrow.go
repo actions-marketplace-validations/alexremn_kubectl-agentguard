@@ -1,0 +1,206 @@
+package audit
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+)
+
+// readOnlyRole is the default ClusterRole that stands in for wildcards: it reads workloads and configuration, no Secrets.
+const readOnlyRole = "system:aggregate-to-view"
+
+// maxPasses bounds narrowing.run. Two passes change something (wildcards, then everything else) and a third one finds
+// nothing left; more means a defect.
+const maxPasses = 5
+
+// narrowing takes away from a subject's grants what AG001 to AG006 flag, and records it. It asks the rules what that
+// is and has no opinion of its own.
+type narrowing struct {
+	subject     Subject
+	secretNames []string // the Secrets that the subject's workloads read, all in its own namespace
+	readOnly    []rbacv1.PolicyRule
+	removed     []Removal
+}
+
+func newNarrowing(r *resolver, subject Subject) (*narrowing, error) {
+	builtins, err := builtinClusterRoles()
+	if err != nil {
+		return nil, err
+	}
+	n := &narrowing{subject: subject}
+	for i := range builtins {
+		if builtins[i].Name == readOnlyRole {
+			n.readOnly = builtins[i].Rules
+		}
+	}
+	for _, w := range r.workloads[subject] {
+		n.secretNames = append(n.secretNames, w.SecretNames...)
+	}
+	n.secretNames = sortedUnique(n.secretNames)
+	return n, nil
+}
+
+// run narrows candidate until no rule fires on it.
+func (n *narrowing) run(candidate []grant) ([]grant, error) {
+	for range maxPasses {
+		findings := evaluateRBAC(n.subject, candidate)
+		if len(findings) == 0 {
+			return candidate, nil
+		}
+		// Wildcards first: what they stand for is only known once they are gone.
+		if i := slices.IndexFunc(findings, func(f rbacFinding) bool { return f.RuleID == "AG003" }); i >= 0 {
+			candidate = n.replaceWildcards(candidate, &findings[i])
+		} else {
+			candidate = n.removeFlagged(candidate, findings)
+		}
+	}
+	return nil, errors.New("internal error: the suggested roles still have findings")
+}
+
+func (n *narrowing) replaceWildcards(candidate []grant, wildcards *rbacFinding) []grant {
+	var out []grant
+	for i := range candidate {
+		if !slices.Contains(wildcards.grants, i) {
+			out = append(out, candidate[i])
+		}
+	}
+	for i, flagged := range wildcards.grants {
+		rules, replacement := n.withoutWildcards(candidate[flagged].rule)
+		for _, rule := range rules {
+			out = append(out, grant{namespace: candidate[flagged].namespace, rule: rule})
+		}
+		n.record(wildcards, i, replacement)
+	}
+	return out
+}
+
+// withoutWildcards returns the reading part of a rule with a wildcard, and says what it is.
+func (n *narrowing) withoutWildcards(rule rbacv1.PolicyRule) (rules []rbacv1.PolicyRule, replacement string) {
+	if !slices.Contains(rule.Resources, rbacv1.ResourceAll) && !slices.Contains(rule.APIGroups, rbacv1.APIGroupAll) {
+		rule.Verbs = readVerbs
+		return []rbacv1.PolicyRule{rule}, strings.Join(readVerbs, ", ") + " on the same resources"
+	}
+	// Only what the rule allowed itself: the proposal must not grant anything new.
+	for _, readable := range n.readOnly {
+		part := rbacv1.PolicyRule{
+			APIGroups:     allowedBy(rule.APIGroups, readable.APIGroups, apiGroupMatches),
+			Resources:     allowedBy(rule.Resources, readable.Resources, resourceMatches),
+			Verbs:         allowedBy(rule.Verbs, readable.Verbs, verbMatches),
+			ResourceNames: rule.ResourceNames,
+		}
+		if len(part.APIGroups) > 0 && len(part.Resources) > 0 && len(part.Verbs) > 0 {
+			rules = append(rules, part)
+		}
+	}
+	if len(rules) == 0 {
+		return nil, ""
+	}
+	return rules, "what ClusterRole " + readOnlyRole + " allows of it (read-only, without secrets)"
+}
+
+// allowedBy returns the requested entries that at least one entry of a rule matches.
+func allowedBy(ruleEntries, requested []string, matches func(ruleEntry, requested string) bool) []string {
+	return matching(requested, func(r string) bool {
+		return slices.ContainsFunc(ruleEntries, func(entry string) bool { return matches(entry, r) })
+	})
+}
+
+// removeFlagged subtracts the evidence of every finding from the rules it came from.
+func (n *narrowing) removeFlagged(candidate []grant, findings []rbacFinding) []grant {
+	rest := make([][]rbacv1.PolicyRule, len(candidate))
+	for i := range candidate {
+		rest[i] = []rbacv1.PolicyRule{candidate[i].rule}
+	}
+	var scoped []grant
+	for i := range findings {
+		f := &findings[i]
+		for j := range f.Evidence {
+			e, from := &f.Evidence[j], f.grants[j]
+			if e.Context {
+				continue
+			}
+			rest[from] = subtract(rest[from], e)
+			replacement := ""
+			if f.RuleID == "AG005" && slices.Contains(e.Verbs, "get") && n.readsSecretsIn(candidate[from].namespace) {
+				scoped = append(scoped, n.namedSecrets())
+				replacement = fmt.Sprintf("get on secrets named %s in namespace %s", strings.Join(n.secretNames, ", "), n.subject.Namespace)
+			}
+			n.record(f, j, replacement)
+		}
+	}
+	for i := range candidate {
+		for _, rule := range rest[i] {
+			scoped = append(scoped, grant{namespace: candidate[i].namespace, rule: rule})
+		}
+	}
+	return scoped
+}
+
+// readsSecretsIn reports whether a grant in namespace ("" = cluster-wide) covers Secrets that the subject's workloads
+// are known to read.
+func (n *narrowing) readsSecretsIn(namespace string) bool {
+	return len(n.secretNames) > 0 && (namespace == "" || namespace == n.subject.Namespace)
+}
+
+func (n *narrowing) namedSecrets() grant {
+	return grant{namespace: n.subject.Namespace, rule: rbacv1.PolicyRule{
+		APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: n.secretNames, Verbs: []string{"get"},
+	}}
+}
+
+// subtract removes every combination of e's API groups, resources and verbs from rules. A rule that loses only a part
+// is split into the rules for the rest.
+func subtract(rules []rbacv1.PolicyRule, e *Evidence) []rbacv1.PolicyRule {
+	var out []rbacv1.PolicyRule
+	for _, rule := range rules {
+		groups, otherGroups := partition(rule.APIGroups, e.APIGroups)
+		resources, otherResources := partition(rule.Resources, e.Resources)
+		verbs, otherVerbs := partition(rule.Verbs, e.Verbs)
+		if len(groups) == 0 || len(resources) == 0 || len(verbs) == 0 {
+			out = append(out, rule)
+			continue
+		}
+		for _, part := range []struct{ groups, resources, verbs []string }{
+			{otherGroups, rule.Resources, rule.Verbs},
+			{groups, otherResources, rule.Verbs},
+			{groups, resources, otherVerbs},
+		} {
+			if len(part.groups) > 0 && len(part.resources) > 0 && len(part.verbs) > 0 {
+				out = append(out, rbacv1.PolicyRule{
+					APIGroups: part.groups, Resources: part.resources, Verbs: part.verbs, ResourceNames: rule.ResourceNames,
+				})
+			}
+		}
+	}
+	return out
+}
+
+// partition splits entries into those that are in named and the others.
+func partition(entries, named []string) (in, others []string) {
+	for _, entry := range entries {
+		if slices.Contains(named, entry) {
+			in = append(in, entry)
+		} else {
+			others = append(others, entry)
+		}
+	}
+	return in, others
+}
+
+// record notes that the i-th evidence entry of f is taken away.
+func (n *narrowing) record(f *rbacFinding, i int, replacement string) {
+	e := &f.Evidence[i]
+	n.removed = append(n.removed, Removal{
+		RuleID: f.RuleID, Scope: e.Scope, APIGroups: e.APIGroups, Resources: e.Resources, Verbs: e.Verbs, ResourceNames: e.ResourceNames,
+		Reason: f.Title, Replacement: replacement,
+	})
+}
+
+// sortedRemovals returns what was recorded, never nil.
+func (n *narrowing) sortedRemovals() []Removal {
+	slices.SortFunc(n.removed, compareRemovals)
+	return append([]Removal{}, slices.CompactFunc(n.removed, func(a, b Removal) bool { return compareRemovals(a, b) == 0 })...)
+}

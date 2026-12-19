@@ -1,7 +1,14 @@
 package audit
 
 import (
-	"errors"
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/alexremn/kubectl-agentguard/pkg/kube"
 )
@@ -9,5 +16,193 @@ import (
 // Suggest returns least-privilege roles that keep what the rules do not flag in the subject's direct grants.
 // The error wraps ErrSubjectNotFound when snap does not contain the subject.
 func Suggest(snap *kube.Snapshot, subject Subject) (*Suggestion, error) {
-	return nil, errors.New("audit.Suggest: not implemented")
+	r, err := newResolver(snap, nil)
+	if err != nil {
+		return nil, err
+	}
+	if !r.has(subject) {
+		return nil, fmt.Errorf("%w: %s", ErrSubjectNotFound, subject)
+	}
+	direct := r.directGrants(subject)
+	candidate, notes := candidateOf(direct)
+	n, err := newNarrowing(r, subject)
+	if err != nil {
+		return nil, err
+	}
+	kept, err := n.run(candidate)
+	if err != nil {
+		return nil, err
+	}
+	s := &Suggestion{
+		Subject: subject, Removed: n.sortedRemovals(),
+		Notes:    slices.Concat(bindingNotes(snap, subject, direct), notes, remainingPathNotes(kept), inheritanceNotes(r.inheritedGrants(subject))),
+		Warnings: r.collectWarnings(snap, nil),
+	}
+	s.Roles, s.ClusterRoles = rolesOf(subject, kept)
+	return s, nil
+}
+
+// candidateOf reduces grants to what has an effect: a scope and a rule that the API server accepts in a role. A rule
+// for nonResourceURLs has none through a RoleBinding, and a Role cannot even hold one; the notes name those.
+func candidateOf(grants []grant) (candidate []grant, notes []string) {
+	for i := range grants {
+		rule := grants[i].rule
+		if len(rule.Verbs) == 0 {
+			continue
+		}
+		if urls := rule.NonResourceURLs; len(urls) > 0 && grants[i].namespace != "" {
+			notes = append(notes, fmt.Sprintf("Left out: %s on nonResourceURLs %s in namespace %s. A RoleBinding grants no nonResourceURLs, so the rule has no effect.",
+				strings.Join(rule.Verbs, ", "), strings.Join(urls, ", "), grants[i].namespace))
+		} else if len(urls) > 0 {
+			candidate = append(candidate, grant{rule: rbacv1.PolicyRule{Verbs: rule.Verbs, NonResourceURLs: urls}})
+		}
+		if len(rule.APIGroups) > 0 && len(rule.Resources) > 0 {
+			rule.NonResourceURLs = nil
+			candidate = append(candidate, grant{namespace: grants[i].namespace, rule: rule})
+		}
+	}
+	slices.SortFunc(candidate, compareGrants)
+	return slices.CompactFunc(candidate, func(a, b grant) bool { return compareGrants(a, b) == 0 }), sortedUnique(notes)
+}
+
+// bindingNotes says what to do with every binding behind grants, which must be sorted.
+func bindingNotes(snap *kube.Snapshot, subject Subject, grants []grant) []string {
+	if len(grants) == 0 {
+		return []string{"No binding that names the subject grants it anything, so there is nothing to narrow."}
+	}
+	roles := map[kube.ObjectRef]kube.ObjectRef{}
+	for i := range grants {
+		roles[grants[i].binding] = grants[i].role
+	}
+	var notes []string
+	for _, ref := range slices.SortedFunc(maps.Keys(roles), compareRefs) {
+		advice := "Delete it."
+		if namesOthers(snap, ref, subject) {
+			advice = "It also names other subjects: take this subject out of it instead of deleting it."
+		}
+		notes = append(notes, fmt.Sprintf("Replaced by this proposal: %s (to %s). %s", ref, roles[ref], advice))
+	}
+	return notes
+}
+
+// namesOthers reads the binding itself, because the resolver leaves out the subjects that it does not audit.
+func namesOthers(snap *kube.Snapshot, ref kube.ObjectRef, subject Subject) bool {
+	isOther := func(s rbacv1.Subject) bool {
+		named, _ := normalizeSubject(s, ref.Namespace)
+		return named != subject
+	}
+	if ref.Kind == kindRoleBinding {
+		return slices.ContainsFunc(snap.RoleBindings, func(b rbacv1.RoleBinding) bool {
+			return b.Namespace == ref.Namespace && b.Name == ref.Name && slices.ContainsFunc(b.Subjects, isOther)
+		})
+	}
+	return slices.ContainsFunc(snap.ClusterRoleBindings, func(b rbacv1.ClusterRoleBinding) bool {
+		return b.Name == ref.Name && slices.ContainsFunc(b.Subjects, isOther)
+	})
+}
+
+// remainingPathNotes names the ways to act beyond the suggested permissions that no rule flags and that are therefore
+// still in them, with the permissions that open each.
+func remainingPathNotes(kept []grant) []string {
+	kept = slices.SortedFunc(slices.Values(kept), compareGrants)
+	paths := escalationPaths(kept)
+	notes := make([]string, 0, len(paths))
+	for i := range paths {
+		items := itemsOf(kept, hitsOf(paths[i].Kind, paths[i].Scope, kept))
+		through := make([]string, 0, len(items))
+		for j := range items {
+			it := &items[j]
+			access := strings.Join(it.Verbs, ", ") + " on " + strings.Join(it.Resources, ", ")
+			if len(it.ResourceNames) > 0 {
+				access += " named " + strings.Join(it.ResourceNames, ", ")
+			}
+			through = append(through, access)
+		}
+		notes = append(notes, fmt.Sprintf("Still possible with these roles: %s (%s). No rule flags it on its own; remove it if the agent does not need it.",
+			paths[i].Description, strings.Join(sortedUnique(through), "; ")))
+	}
+	return notes
+}
+
+// hitsOf returns the permissions behind the escalation path of one kind and scope.
+func hitsOf(kind, scope string, grants []grant) []hit {
+	for _, e := range escalations {
+		if e.kind == kind {
+			return slices.DeleteFunc(e.find(grants), func(h hit) bool { return grants[h.grant].scope() != scope })
+		}
+	}
+	return nil
+}
+
+func inheritanceNotes(inherited []grant) []string {
+	if len(inherited) == 0 {
+		return nil
+	}
+	groups := make([]string, 0, len(inherited))
+	for i := range inherited {
+		groups = append(groups, inherited[i].via)
+	}
+	return []string{"The subject also inherits permissions from " + strings.Join(sortedUnique(groups), ", ") +
+		". Replacing its bindings does not change them: see the suggestions for the groups."}
+}
+
+// rolesOf packs grants into one Role per namespace and one ClusterRole.
+func rolesOf(subject Subject, grants []grant) ([]rbacv1.Role, []rbacv1.ClusterRole) {
+	roles, clusterRoles := []rbacv1.Role{}, []rbacv1.ClusterRole{}
+	rules := map[string][]rbacv1.PolicyRule{}
+	for i := range grants {
+		rules[grants[i].namespace] = append(rules[grants[i].namespace], grants[i].rule)
+	}
+	managed := map[string]string{"app.kubernetes.io/managed-by": "kubectl-agentguard"}
+	for _, namespace := range slices.Sorted(maps.Keys(rules)) {
+		compacted := compactRules(rules[namespace])
+		if namespace == "" {
+			name := roleName(strings.TrimPrefix(subject.Namespace+"-"+subject.Name, "-"))
+			clusterRoles = append(clusterRoles, rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: managed}, Rules: compacted})
+			continue
+		}
+		meta := metav1.ObjectMeta{Namespace: namespace, Name: roleName(subject.Name), Labels: managed}
+		roles = append(roles, rbacv1.Role{ObjectMeta: meta, Rules: compacted})
+	}
+	return roles, clusterRoles
+}
+
+// roleName makes a DNS-1123 label of at most 63 characters that ends in "least-privilege".
+// ponytail: two names that differ only in replaced or cut characters give the same role name; a hash of the subject in
+// the name would keep them apart.
+func roleName(subject string) string {
+	const suffix = "-least-privilege"
+	name := strings.Map(func(c rune) rune {
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+			return c
+		}
+		return '-'
+	}, strings.ToLower(subject))
+	name = strings.Trim(name, "-")
+	name = name[:min(len(name), 63-len(suffix))]
+	return strings.TrimLeft(strings.TrimRight(name, "-")+suffix, "-")
+}
+
+// compactRules sorts rules and merges the resources of those that are otherwise equal.
+func compactRules(rules []rbacv1.PolicyRule) []rbacv1.PolicyRule {
+	var out []rbacv1.PolicyRule
+	for _, rule := range normalizeRules(rules) {
+		same := slices.IndexFunc(out, func(other rbacv1.PolicyRule) bool {
+			other.Resources = rule.Resources
+			return compareRules(other, rule) == 0
+		})
+		if same < 0 {
+			out = append(out, rule)
+			continue
+		}
+		out[same].Resources = append(out[same].Resources, rule.Resources...)
+	}
+	return normalizeRules(out)
+}
+
+func compareRemovals(a, b Removal) int {
+	return cmp.Or(
+		cmp.Compare(a.RuleID, b.RuleID), cmp.Compare(a.Scope, b.Scope), slices.Compare(a.APIGroups, b.APIGroups),
+		slices.Compare(a.Resources, b.Resources), slices.Compare(a.Verbs, b.Verbs), slices.Compare(a.ResourceNames, b.ResourceNames),
+	)
 }
