@@ -66,7 +66,7 @@ AG001-AG006 are functions over the grants of a subject (`rule_ag00*.go`). Most a
 
 A subject has at most one finding per rule, with all the evidence in it. A finding that rests on one broad group alone is reported on the group, if the group is audited too.
 
-Escalation paths answer what the subject could do next: take full control, run a pod as another ServiceAccount, run commands in its pods, mint its token, impersonate, get around the RBAC escalation check, or change admission webhooks. The first four list the ServiceAccounts they reach whose blast radius is HIGH or above. The blast radius of a subject is the highest of its findings, MEDIUM if it has a path, and that of the reached accounts, one step deep. It is information: the exit code depends on findings only.
+Escalation paths answer what the subject could do next: take full control, run a pod as another ServiceAccount, run commands in its pods, mint its token, impersonate, get around the RBAC escalation check, or change admission webhooks. The first four list the ServiceAccounts they reach whose blast radius is HIGH or above. The blast radius of a subject is the highest of its findings, MEDIUM if it has a path, and the highest AG001-AG007 finding, from HIGH up, of the reached accounts, one step deep. It is information: the exit code depends on findings only.
 
 ## suggest
 

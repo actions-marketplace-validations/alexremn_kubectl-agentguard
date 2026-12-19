@@ -4,7 +4,7 @@ Offline input for trying the tool, and its exact output. Run the commands from t
 
 | File | What it shows |
 |---|---|
-| `vulnerable-agent.yaml` | An agent and its neighbours in the namespace `agents`. Each role, ServiceAccount or workload that breaks a rule has the ID of the rule in its name and a comment that says why. Do not apply it to a cluster that matters. |
+| `vulnerable-agent.yaml` | An agent and its neighbours in the namespace `agents`. Each role or workload that breaks a rule has the ID of the rule in its name and a comment that says why. Do not apply it to a cluster that matters. |
 | `fixed-agent.yaml` | The same `ai-agent` with the rules that `suggest` proposes, under a shorter role name. No finding. |
 | `iam/main.tf` | Terraform for AG007: one Pod Identity role that is reported, and one with the same policy that is not, because its trust policy names the cluster and the namespace. |
 | `iam/irsa-role.json` | An IRSA role in the JSON that `aws iam get-account-authorization-details` prints, with a trust policy that accepts every namespace. Reported by AG007. |

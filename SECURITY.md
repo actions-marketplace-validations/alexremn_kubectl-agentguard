@@ -14,8 +14,8 @@ or by email to **security@doneright.dev**.
 
 Do **not** open a public issue for a suspected vulnerability.
 
-We aim to acknowledge reports within **7 days** and to provide a remediation
-plan or fix timeline shortly after triage.
+You will get an answer as early as possible, within a week at the latest. A
+remediation plan or fix timeline follows shortly after triage.
 
 ## Scope
 
