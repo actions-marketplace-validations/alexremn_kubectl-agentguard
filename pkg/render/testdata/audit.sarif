@@ -1,0 +1,362 @@
+{
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "kubectl-agentguard",
+          "version": "v1.2.3",
+          "informationUri": "https://github.com/alexremn/kubectl-agentguard",
+          "rules": [
+            {
+              "id": "AG001",
+              "name": "ContainerInjectionIntoRunningPods",
+              "shortDescription": {
+                "text": "Container injection into running pods"
+              },
+              "fullDescription": {
+                "text": "Writing to pods/dynamic (Kubernetes 1.38+) or pods/ephemeralcontainers adds a container to a pod that is already running. A prompt-injected or buggy agent can use it to run code of its choice inside existing pods."
+              },
+              "help": {
+                "text": "Remove create, patch and update on pods/dynamic and pods/ephemeralcontainers from the role, including wildcard entries such as */dynamic that match them."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "9.5",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            },
+            {
+              "id": "AG002",
+              "name": "PodExecAttachPortForwardCombinedWithSecretAccessOrMultiNamespaceScope",
+              "shortDescription": {
+                "text": "Pod exec/attach/port-forward combined with secret access or multi-namespace scope"
+              },
+              "fullDescription": {
+                "text": "The subject can run commands in, attach to or open connections to running pods, and it can also read Secrets or do so in more than one namespace. A prompt-injected or buggy agent can use that to take credentials or to act inside workloads that are not its own."
+              },
+              "help": {
+                "text": "Remove create and get on pods/exec, pods/attach and pods/portforward. If the agent needs one of them, grant it through a RoleBinding in a single namespace and remove get, list and watch on secrets from the same subject."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "9.5",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            },
+            {
+              "id": "AG003",
+              "name": "WildcardPermissionsOrClusterAdmin",
+              "shortDescription": {
+                "text": "Wildcard permissions or cluster-admin"
+              },
+              "fullDescription": {
+                "text": "A * in verbs, resources or API groups grants everything it matches, including what is added to the cluster later, so a prompt-injected or buggy agent is not limited to what its task needs. cluster-admin has * in all three: full control of the cluster, or of one namespace when a RoleBinding grants it."
+              },
+              "help": {
+                "text": "Replace every * with the exact verbs, resources and API groups the agent needs, and replace a binding to cluster-admin with a binding to a role written that way."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "9.5",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            },
+            {
+              "id": "AG004",
+              "name": "RBACPrivilegeEscalationOrAdmissionWebhookControl",
+              "shortDescription": {
+                "text": "RBAC privilege escalation or admission webhook control"
+              },
+              "fullDescription": {
+                "text": "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce."
+              },
+              "help": {
+                "text": "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "9.5",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            },
+            {
+              "id": "AG005",
+              "name": "UnscopedSecretAccessOrServiceAccountTokenMinting",
+              "shortDescription": {
+                "text": "Unscoped secret access or ServiceAccount token minting"
+              },
+              "fullDescription": {
+                "text": "get, list or watch on secrets without resourceNames lets a prompt-injected or buggy agent read any Secret in the scope of the grant, not only its own. create on serviceaccounts/token lets it obtain tokens for other ServiceAccounts and act with their permissions."
+              },
+              "help": {
+                "text": "Grant only get on secrets, with resourceNames listing the Secrets the agent needs, and remove list and watch. Remove create on serviceaccounts/token."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "8.0",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            },
+            {
+              "id": "AG006",
+              "name": "DestructiveAccessToStatefulWorkloadsOrNamespaces",
+              "shortDescription": {
+                "text": "Destructive access to stateful workloads or namespaces"
+              },
+              "fullDescription": {
+                "text": "delete or deletecollection on StatefulSets, PersistentVolumeClaims, namespaces, CustomResourceDefinitions or database custom resources lets a prompt-injected or buggy agent remove stateful workloads and their data. Deleting a namespace deletes everything in it, and deleting a CustomResourceDefinition deletes every object of that kind."
+              },
+              "help": {
+                "text": "Remove delete and deletecollection on these resources from the role. If a task needs such a deletion, run it under a separate identity that the agent cannot use."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "8.0",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            },
+            {
+              "id": "AG007",
+              "name": "EKSIAMRoleCanPassRolesOrCreatePodIdentityAssociationsWithoutSessionTagConditions",
+              "shortDescription": {
+                "text": "EKS IAM role can pass roles or create Pod Identity associations without session-tag conditions"
+              },
+              "fullDescription": {
+                "text": "An IAM policy allows iam:PassRole or eks:CreatePodIdentityAssociation, and neither the policy nor a role trust policy ties that permission to one EKS cluster and namespace. A prompt-injected or buggy agent that holds the role can hand other IAM roles to AWS services or to ServiceAccounts."
+              },
+              "help": {
+                "text": "Remove the action, or for EKS Pod Identity add StringEquals conditions on aws:PrincipalTag/eks-cluster-name and aws:PrincipalTag/kubernetes-namespace to the statement, or on the same aws:RequestTag keys to the role's trust policy. For IRSA, whose sessions carry no session tags, restrict the :sub condition of the trust policy to ServiceAccounts in named namespaces."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "security-severity": "8.0",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            },
+            {
+              "id": "AG008",
+              "name": "PrivilegedServiceAccountTokenIsAutomountedIntoWorkloads",
+              "shortDescription": {
+                "text": "Privileged ServiceAccount token is automounted into workloads"
+              },
+              "fullDescription": {
+                "text": "The ServiceAccount has at least one finding from AG001 to AG006 and its token is mounted into the pods that run as it, so a prompt-injected or buggy agent in such a pod can use those permissions. Whether the workload uses the token cannot be determined statically."
+              },
+              "help": {
+                "text": "If the workload does not call the Kubernetes API, set automountServiceAccountToken: false in its pod spec. If it does, reduce the ServiceAccount's permissions as the other findings describe."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "security-severity": "5.5",
+                "tags": [
+                  "security",
+                  "kubernetes"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "AG002",
+          "ruleIndex": 1,
+          "level": "error",
+          "message": {
+            "text": "ServiceAccount/agents/ai-agent: can exec into pods in namespace agents and read Secrets there"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "manifests/rbac.yaml",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 12
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "ServiceAccount/agents/ai-agent",
+                  "kind": "resource"
+                }
+              ]
+            }
+          ],
+          "relatedLocations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "manifests/rbac.yaml",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 30
+                }
+              }
+            },
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "manifests/rbac.yaml",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 50
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "agentguard/v1": "2ce53886273df12454ad7d42c435d4edad397591cf153ba38893600095948b78"
+          },
+          "properties": {
+            "severity": "CRITICAL",
+            "subject": "ServiceAccount/agents/ai-agent"
+          }
+        },
+        {
+          "ruleId": "AG003",
+          "ruleIndex": 2,
+          "level": "error",
+          "message": {
+            "text": "ServiceAccount/agents/ai-agent: is bound to cluster-admin through ClusterRoleBinding/agent-admin"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "manifests/admin.yaml",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 3
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "ServiceAccount/agents/ai-agent",
+                  "kind": "resource"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "agentguard/v1": "c42deb3a143d95e3a0ab88f723cc83d24c6bff4880c178d5ddf6ce841f59f76c"
+          },
+          "properties": {
+            "severity": "CRITICAL",
+            "subject": "ServiceAccount/agents/ai-agent"
+          }
+        },
+        {
+          "ruleId": "AG007",
+          "ruleIndex": 6,
+          "level": "error",
+          "message": {
+            "text": "IAMRole/deployer: policy aws_iam_policy.deployer allows iam:PassRole without session-tag conditions"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "file:///srv/iam%20files/main.tf"
+                },
+                "region": {
+                  "startLine": 7
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "IAMRole/deployer",
+                  "kind": "resource"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "agentguard/v1": "31906b3173573a3be96aa3e61ab55dbe46780ba205a4c272e7e49912578e28d6"
+          },
+          "properties": {
+            "severity": "HIGH",
+            "subject": "IAMRole/deployer"
+          }
+        },
+        {
+          "ruleId": "AG008",
+          "ruleIndex": 7,
+          "level": "warning",
+          "message": {
+            "text": "ServiceAccount/agents/ai-agent: its token is mounted into 1 workload; whether it is used cannot be determined statically"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "manifests/deploy.yaml",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1
+                }
+              },
+              "logicalLocations": [
+                {
+                  "fullyQualifiedName": "ServiceAccount/agents/ai-agent",
+                  "kind": "resource"
+                }
+              ]
+            }
+          ],
+          "partialFingerprints": {
+            "agentguard/v1": "ff8c9f0e5461ca04b0fd027742c7aa2afb8b75c2628b5f9097bb1f0786c635a7"
+          },
+          "properties": {
+            "severity": "MEDIUM",
+            "subject": "ServiceAccount/agents/ai-agent"
+          }
+        }
+      ]
+    }
+  ]
+}

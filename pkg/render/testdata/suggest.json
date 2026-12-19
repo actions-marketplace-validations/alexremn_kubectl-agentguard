@@ -1,0 +1,132 @@
+{
+  "schemaVersion": "v1",
+  "command": "suggest",
+  "subject": {
+    "kind": "ServiceAccount",
+    "namespace": "agents",
+    "name": "ai-agent"
+  },
+  "roles": [
+    {
+      "kind": "Role",
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "metadata": {
+        "name": "ai-agent-least-privilege",
+        "namespace": "agents",
+        "labels": {
+          "app.kubernetes.io/managed-by": "kubectl-agentguard"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "configmaps",
+            "pods"
+          ]
+        },
+        {
+          "verbs": [
+            "get"
+          ],
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "resourceNames": [
+            "llm-key"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "Role",
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "metadata": {
+        "name": "ai-agent-least-privilege",
+        "namespace": "shared",
+        "labels": {
+          "app.kubernetes.io/managed-by": "kubectl-agentguard"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "get"
+          ],
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "deployments"
+          ]
+        }
+      ]
+    }
+  ],
+  "clusterRoles": [
+    {
+      "kind": "ClusterRole",
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "metadata": {
+        "name": "agents-ai-agent-least-privilege",
+        "labels": {
+          "app.kubernetes.io/managed-by": "kubectl-agentguard"
+        }
+      },
+      "rules": [
+        {
+          "verbs": [
+            "get"
+          ],
+          "nonResourceURLs": [
+            "/metrics"
+          ]
+        }
+      ]
+    }
+  ],
+  "removed": [
+    {
+      "ruleId": "AG002",
+      "scope": "agents",
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods/exec"
+      ],
+      "verbs": [
+        "create"
+      ],
+      "reason": "exec combined with secret access"
+    },
+    {
+      "ruleId": "AG005",
+      "scope": "agents",
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "secrets"
+      ],
+      "verbs": [
+        "get"
+      ],
+      "reason": "unscoped secret access",
+      "replacement": "get on secrets named llm-key"
+    }
+  ],
+  "notes": [
+    "replace RoleBinding/agents/agent"
+  ],
+  "warnings": []
+}

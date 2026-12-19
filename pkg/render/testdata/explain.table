@@ -1,0 +1,29 @@
+Subject:       ServiceAccount/agents/ai-agent
+Blast radius:  CRITICAL
+
+Workloads:
+  Deployment/agents/ai-agent
+
+Bindings:
+  ServiceAccount/agents/ai-agent -> ClusterRoleBinding/agent-admin -> ClusterRole/cluster-admin  (scope *)
+  ServiceAccount/agents/ai-agent -> ClusterRoleBinding/system:basic-user -> ClusterRole/system:basic-user  (scope *) via Group/system:authenticated
+  ServiceAccount/agents/ai-agent -> RoleBinding/agents/agent -> Role/agents/agent  (scope agents)
+
+Effective permissions:
+  SCOPE   API GROUPS            RESOURCES                                         VERBS       NAMES         ROLE
+  *       *                     *                                                 *           -             ClusterRole/cluster-admin
+  *       -                     nonResourceURLs:*                                 *           -             ClusterRole/cluster-admin
+  *       authorization.k8s.io  selfsubjectaccessreviews,selfsubjectrulesreviews  create      -             ClusterRole/system:basic-user
+  agents  "",apps               configmaps                                        get,update  agent-config  Role/agents/agent
+
+Escalation paths:
+  full-control: full control of the cluster
+    through ClusterRoleBinding/agent-admin -> ClusterRole/cluster-admin  (scope *)
+    reaches ServiceAccount/ci/deployer (HIGH)
+  admission-control: can change admission webhooks
+    through ClusterRoleBinding/agent-admin -> ClusterRole/cluster-admin  (scope *)
+
+Findings:
+  SEVERITY  RULE   FINDING
+  CRITICAL  AG003  is bound to cluster-admin through ClusterRoleBinding/agent-admin
+  MEDIUM    AG008  its token is mounted into 1 workload; whether it is used cannot be determined statically

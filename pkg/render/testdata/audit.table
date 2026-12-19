@@ -1,0 +1,7 @@
+SEVERITY  RULE   SUBJECT                         SCOPE   FINDING
+CRITICAL  AG002  ServiceAccount/agents/ai-agent  agents  can exec into pods in namespace agents and read Secrets there
+CRITICAL  AG003  ServiceAccount/agents/ai-agent  *       is bound to cluster-admin through ClusterRoleBinding/agent-admin
+HIGH      AG007  IAMRole/deployer                -       policy aws_iam_policy.deployer allows iam:PassRole without session-tag conditions
+MEDIUM    AG008  ServiceAccount/agents/ai-agent  -       its token is mounted into 1 workload; whether it is used cannot be determined statically
+
+4 findings (2 critical, 1 high, 1 medium, 0 low) in 2 of 3 audited subjects; 2 subjects skipped

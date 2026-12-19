@@ -1,0 +1,72 @@
+# Least-privilege proposal for ServiceAccount/agents/ai-agent, written by kubectl-agentguard.
+# It leaves out what the rules flag. It cannot tell which of the remaining permissions are unused.
+#
+# Removed:
+# - AG002, scope agents: verbs create; resources pods/exec; API groups ""
+#   why: exec combined with secret access
+# - AG005, scope agents: verbs get; resources secrets; API groups ""
+#   why: unscoped secret access
+#   replaced by: get on secrets named llm-key
+#
+# Notes:
+# - replace RoleBinding/agents/agent
+#
+# To use it: the roleRef of a binding is immutable, so an existing binding cannot be pointed at another role.
+# 1. Create the roles below.
+# 2. Create a new binding from each role to ServiceAccount/agents/ai-agent:
+#    - a RoleBinding in namespace agents to Role ai-agent-least-privilege
+#    - a RoleBinding in namespace shared to Role ai-agent-least-privilege
+#    - a ClusterRoleBinding to ClusterRole agents-ai-agent-least-privilege
+# 3. Delete the old bindings of the subject. Until then it keeps every permission it has now.
+#
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubectl-agentguard
+  name: ai-agent-least-privilege
+  namespace: agents
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - pods
+  verbs:
+  - get
+  - list
+- apiGroups:
+  - ""
+  resourceNames:
+  - llm-key
+  resources:
+  - secrets
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubectl-agentguard
+  name: ai-agent-least-privilege
+  namespace: shared
+rules:
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  verbs:
+  - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kubectl-agentguard
+  name: agents-ai-agent-least-privilege
+rules:
+- nonResourceURLs:
+  - /metrics
+  verbs:
+  - get

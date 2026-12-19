@@ -1,0 +1,187 @@
+command: audit
+failOn: LOW
+failed: true
+findings:
+- evidence:
+  - apiGroups:
+    - ""
+    binding:
+      kind: RoleBinding
+      name: agent
+      namespace: agents
+    bindingSource:
+      file: manifests/rbac.yaml
+      line: 50
+    context: true
+    resources:
+    - secrets
+    role:
+      kind: Role
+      name: agent
+      namespace: agents
+    scope: agents
+    source:
+      file: manifests/rbac.yaml
+      line: 30
+    summary: secrets read through RoleBinding/agents/agent
+    verbs:
+    - list
+  - apiGroups:
+    - ""
+    binding:
+      kind: RoleBinding
+      name: agent
+      namespace: agents
+    bindingSource:
+      file: manifests/rbac.yaml
+      line: 50
+    resources:
+    - pods/exec
+    role:
+      kind: Role
+      name: agent
+      namespace: agents
+    scope: agents
+    source:
+      file: manifests/rbac.yaml
+      line: 12
+    summary: pod access through RoleBinding/agents/agent
+    verbs:
+    - create
+  message: can exec into pods in namespace agents and read Secrets there
+  rationale: The subject can run commands in, attach to or open connections to running
+    pods, and it can also read Secrets or do so in more than one namespace. A prompt-injected
+    or buggy agent can use that to take credentials or to act inside workloads that
+    are not its own.
+  remediation: Remove create and get on pods/exec, pods/attach and pods/portforward.
+    If the agent needs one of them, grant it through a RoleBinding in a single namespace
+    and remove get, list and watch on secrets from the same subject.
+  ruleId: AG002
+  severity: CRITICAL
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+  title: Pod exec/attach/port-forward combined with secret access or multi-namespace
+    scope
+- evidence:
+  - apiGroups:
+    - '*'
+    binding:
+      kind: ClusterRoleBinding
+      name: agent-admin
+    bindingSource:
+      file: manifests/admin.yaml
+      line: 3
+    resources:
+    - '*'
+    role:
+      kind: ClusterRole
+      name: cluster-admin
+    scope: '*'
+    summary: bound to cluster-admin
+    verbs:
+    - '*'
+  message: is bound to cluster-admin through ClusterRoleBinding/agent-admin
+  rationale: 'A * in verbs, resources or API groups grants everything it matches,
+    including what is added to the cluster later, so a prompt-injected or buggy agent
+    is not limited to what its task needs. cluster-admin has * in all three: full
+    control of the cluster, or of one namespace when a RoleBinding grants it.'
+  remediation: Replace every * with the exact verbs, resources and API groups the
+    agent needs, and replace a binding to cluster-admin with a binding to a role written
+    that way.
+  ruleId: AG003
+  severity: CRITICAL
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+  title: Wildcard permissions or cluster-admin
+- evidence:
+  - iam:
+      actions:
+      - iam:PassRole
+      missing:
+      - eks-cluster-name
+      - kubernetes-namespace
+      policy: aws_iam_policy.deployer
+      role: deployer
+      sid: Pass
+      trust: pod-identity
+    source:
+      file: /srv/iam files/main.tf
+      line: 7
+    summary: aws_iam_policy.deployer allows iam:PassRole
+  message: policy aws_iam_policy.deployer allows iam:PassRole without session-tag
+    conditions
+  rationale: An IAM policy allows iam:PassRole or eks:CreatePodIdentityAssociation,
+    and neither the policy nor a role trust policy ties that permission to one EKS
+    cluster and namespace. A prompt-injected or buggy agent that holds the role can
+    hand other IAM roles to AWS services or to ServiceAccounts.
+  remediation: Remove the action, or for EKS Pod Identity add StringEquals conditions
+    on aws:PrincipalTag/eks-cluster-name and aws:PrincipalTag/kubernetes-namespace
+    to the statement, or on the same aws:RequestTag keys to the role's trust policy.
+    For IRSA, whose sessions carry no session tags, restrict the :sub condition of
+    the trust policy to ServiceAccounts in named namespaces.
+  ruleId: AG007
+  severity: HIGH
+  subject:
+    kind: IAMRole
+    name: deployer
+  title: EKS IAM role can pass roles or create Pod Identity associations without session-tag
+    conditions
+- evidence:
+  - source:
+      file: manifests/deploy.yaml
+      line: 1
+    summary: Deployment/agents/ai-agent mounts the token
+    workload:
+      kind: Deployment
+      name: ai-agent
+      namespace: agents
+  message: its token is mounted into 1 workload; whether it is used cannot be determined
+    statically
+  rationale: The ServiceAccount has at least one finding from AG001 to AG006 and its
+    token is mounted into the pods that run as it, so a prompt-injected or buggy agent
+    in such a pod can use those permissions. Whether the workload uses the token cannot
+    be determined statically.
+  remediation: 'If the workload does not call the Kubernetes API, set automountServiceAccountToken:
+    false in its pod spec. If it does, reduce the ServiceAccount''s permissions as
+    the other findings describe.'
+  ruleId: AG008
+  severity: MEDIUM
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+  title: Privileged ServiceAccount token is automounted into workloads
+mode: offline
+schemaVersion: v1
+subjects:
+- blastRadius: CRITICAL
+  findings: 3
+  subject:
+    kind: ServiceAccount
+    name: ai-agent
+    namespace: agents
+- blastRadius: LOW
+  findings: 0
+  subject:
+    kind: User
+    name: ci-bot
+- blastRadius: HIGH
+  findings: 1
+  subject:
+    kind: IAMRole
+    name: deployer
+summary:
+  findings:
+    critical: 2
+    high: 1
+    low: 0
+    medium: 1
+  skipped: 2
+  subjects: 3
+warnings:
+- 'RoleBinding agents/x references ClusterRole <y>, which was not found: its grants
+  are unknown'

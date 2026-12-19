@@ -1,0 +1,213 @@
+{
+  "schemaVersion": "v1",
+  "command": "explain",
+  "subject": {
+    "kind": "ServiceAccount",
+    "namespace": "agents",
+    "name": "ai-agent"
+  },
+  "blastRadius": "CRITICAL",
+  "permissions": [
+    {
+      "scope": "*",
+      "binding": {
+        "kind": "ClusterRoleBinding",
+        "name": "agent-admin"
+      },
+      "role": {
+        "kind": "ClusterRole",
+        "name": "cluster-admin"
+      },
+      "apiGroups": [
+        "*"
+      ],
+      "resources": [
+        "*"
+      ],
+      "verbs": [
+        "*"
+      ]
+    },
+    {
+      "scope": "*",
+      "binding": {
+        "kind": "ClusterRoleBinding",
+        "name": "agent-admin"
+      },
+      "role": {
+        "kind": "ClusterRole",
+        "name": "cluster-admin"
+      },
+      "nonResourceURLs": [
+        "*"
+      ],
+      "verbs": [
+        "*"
+      ]
+    },
+    {
+      "scope": "*",
+      "binding": {
+        "kind": "ClusterRoleBinding",
+        "name": "system:basic-user"
+      },
+      "role": {
+        "kind": "ClusterRole",
+        "name": "system:basic-user"
+      },
+      "via": "Group/system:authenticated",
+      "apiGroups": [
+        "authorization.k8s.io"
+      ],
+      "resources": [
+        "selfsubjectaccessreviews",
+        "selfsubjectrulesreviews"
+      ],
+      "verbs": [
+        "create"
+      ]
+    },
+    {
+      "scope": "agents",
+      "binding": {
+        "kind": "RoleBinding",
+        "namespace": "agents",
+        "name": "agent"
+      },
+      "role": {
+        "kind": "Role",
+        "namespace": "agents",
+        "name": "agent"
+      },
+      "apiGroups": [
+        "",
+        "apps"
+      ],
+      "resources": [
+        "configmaps"
+      ],
+      "resourceNames": [
+        "agent-config"
+      ],
+      "verbs": [
+        "get",
+        "update"
+      ]
+    }
+  ],
+  "escalationPaths": [
+    {
+      "kind": "full-control",
+      "scope": "*",
+      "description": "full control of the cluster",
+      "role": {
+        "kind": "ClusterRole",
+        "name": "cluster-admin"
+      },
+      "binding": {
+        "kind": "ClusterRoleBinding",
+        "name": "agent-admin"
+      },
+      "targets": [
+        {
+          "subject": {
+            "kind": "ServiceAccount",
+            "namespace": "ci",
+            "name": "deployer"
+          },
+          "blastRadius": "HIGH"
+        }
+      ]
+    },
+    {
+      "kind": "admission-control",
+      "scope": "*",
+      "description": "can change admission webhooks",
+      "role": {
+        "kind": "ClusterRole",
+        "name": "cluster-admin"
+      },
+      "binding": {
+        "kind": "ClusterRoleBinding",
+        "name": "agent-admin"
+      }
+    }
+  ],
+  "findings": [
+    {
+      "ruleId": "AG003",
+      "severity": "CRITICAL",
+      "title": "Wildcard permissions or cluster-admin",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "is bound to cluster-admin through ClusterRoleBinding/agent-admin",
+      "rationale": "A * in verbs, resources or API groups grants everything it matches, including what is added to the cluster later, so a prompt-injected or buggy agent is not limited to what its task needs. cluster-admin has * in all three: full control of the cluster, or of one namespace when a RoleBinding grants it.",
+      "remediation": "Replace every * with the exact verbs, resources and API groups the agent needs, and replace a binding to cluster-admin with a binding to a role written that way.",
+      "evidence": [
+        {
+          "summary": "bound to cluster-admin",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "agent-admin"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "cluster-admin"
+          },
+          "scope": "*",
+          "apiGroups": [
+            "*"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "*"
+          ],
+          "bindingSource": {
+            "file": "manifests/admin.yaml",
+            "line": 3
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG008",
+      "severity": "MEDIUM",
+      "title": "Privileged ServiceAccount token is automounted into workloads",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "its token is mounted into 1 workload; whether it is used cannot be determined statically",
+      "rationale": "The ServiceAccount has at least one finding from AG001 to AG006 and its token is mounted into the pods that run as it, so a prompt-injected or buggy agent in such a pod can use those permissions. Whether the workload uses the token cannot be determined statically.",
+      "remediation": "If the workload does not call the Kubernetes API, set automountServiceAccountToken: false in its pod spec. If it does, reduce the ServiceAccount's permissions as the other findings describe.",
+      "evidence": [
+        {
+          "summary": "Deployment/agents/ai-agent mounts the token",
+          "workload": {
+            "kind": "Deployment",
+            "namespace": "agents",
+            "name": "ai-agent"
+          },
+          "source": {
+            "file": "manifests/deploy.yaml",
+            "line": 1
+          }
+        }
+      ]
+    }
+  ],
+  "workloads": [
+    {
+      "kind": "Deployment",
+      "namespace": "agents",
+      "name": "ai-agent"
+    }
+  ],
+  "warnings": []
+}
