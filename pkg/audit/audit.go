@@ -34,12 +34,14 @@ func Audit(snap *kube.Snapshot, iam *eks.Inventory, opts Options) (*Report, erro
 	report := &Report{Findings: []Finding{}, Subjects: []SubjectResult{}, Skipped: len(r.subjects) - len(selected)}
 	byName := len(opts.Subjects) > 0
 	audited := selected
+	var groups []Subject // the ones that report what others inherit; a subject asked for by name shows that itself
 	if !byName {
+		groups = slices.DeleteFunc(slices.Clone(selected), func(s Subject) bool { return s.Kind != KindGroup })
 		audited = slices.Concat(selected, unlinkedIAM(iamBySubject))
 	}
 	for _, s := range audited {
 		a := r.assess(s, iamBySubject[s])
-		findings := r.findings(&a, !byName)
+		findings := r.findings(&a, groups)
 		report.Findings = append(report.Findings, findings...)
 		report.Subjects = append(report.Subjects, SubjectResult{Subject: s, BlastRadius: a.blastRadius, Findings: len(findings)})
 	}
@@ -75,6 +77,7 @@ type assessment struct {
 func (r *resolver) assess(subject Subject, violations []eks.Violation) assessment {
 	grants := r.grants(subject)
 	a := assessment{subject: subject, paths: escalationPaths(grants)}
+	r.addTargets(subject, a.paths)
 	rbac := evaluateRBAC(subject, grants)
 	for i := range rbac {
 		a.rbac = append(a.rbac, rbac[i].Finding)
@@ -86,8 +89,8 @@ func (r *resolver) assess(subject Subject, violations []eks.Violation) assessmen
 	return a
 }
 
-// blastRadius is the highest severity among the findings. An escalation path without a finding is MEDIUM. AG008 never
-// decides it: it needs a finding of a higher severity.
+// blastRadius is the highest severity among the findings and among the ServiceAccounts that the escalation paths reach
+// in one step. An escalation path by itself is MEDIUM. AG008 never decides it: it needs a finding of a higher severity.
 func blastRadius(findings []Finding, paths []EscalationPath) Severity {
 	severity := SeverityLow
 	if len(paths) > 0 {
@@ -95,6 +98,11 @@ func blastRadius(findings []Finding, paths []EscalationPath) Severity {
 	}
 	for i := range findings {
 		severity = maxSeverity(severity, findings[i].Severity)
+	}
+	for i := range paths {
+		for _, target := range paths[i].Targets {
+			severity = maxSeverity(severity, target.BlastRadius)
+		}
 	}
 	return severity
 }
@@ -106,13 +114,11 @@ func maxSeverity(a, b Severity) Severity {
 	return b
 }
 
-// findings returns AG001 to AG008. With groupsReport, a finding that rests on a single group is left to that group,
-// which is always audited.
-func (r *resolver) findings(a *assessment, groupsReport bool) []Finding {
-	rbac := slices.Clone(a.rbac)
-	if groupsReport {
-		rbac = slices.DeleteFunc(rbac, func(f Finding) bool { return isInheritedFromOneGroup(f.Evidence) })
-	}
+// findings returns AG001 to AG008. A finding that rests on a single group is left to that group when it is in groups.
+func (r *resolver) findings(a *assessment, groups []Subject) []Finding {
+	rbac := slices.DeleteFunc(slices.Clone(a.rbac), func(f Finding) bool {
+		return slices.ContainsFunc(groups, func(g Subject) bool { return restsOnGroup(f.Evidence, g) })
+	})
 	out := append([]Finding{}, rbac...)
 	out = append(out, a.iam...)
 	if f := r.automountFinding(a.subject, rbac); f != nil {
@@ -122,9 +128,9 @@ func (r *resolver) findings(a *assessment, groupsReport bool) []Finding {
 	return out
 }
 
-func isInheritedFromOneGroup(evidence []Evidence) bool {
-	via := evidence[0].Via
-	return via != "" && !slices.ContainsFunc(evidence, func(e Evidence) bool { return e.Via != via })
+func restsOnGroup(evidence []Evidence, group Subject) bool {
+	via := group.String()
+	return !slices.ContainsFunc(evidence, func(e Evidence) bool { return e.Via != via })
 }
 
 func compareFindings(a, b Finding) int {

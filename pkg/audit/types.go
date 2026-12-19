@@ -166,7 +166,7 @@ func Rules() []Rule {
 			Title: "RBAC privilege escalation or admission webhook control",
 			Rationale: "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. " +
 				"Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce.",
-			Remediation: "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. " +
+			Remediation: "Remove the bind, escalate and impersonate verbs; let a person or a deployment pipeline with its own identity create the bindings instead. " +
 				"Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations.",
 		},
 		{

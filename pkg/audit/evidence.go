@@ -39,7 +39,7 @@ func newItem(grants []grant, i int, apiGroups, resources, verbs []string) item {
 	g := grants[i] // a copy: the evidence must not point into the caller's slice
 	return item{grant: i, Evidence: Evidence{
 		Binding: &g.binding, Role: &g.role, Scope: g.scope(), Via: g.via,
-		APIGroups: apiGroups, Resources: resources, Verbs: verbs, ResourceNames: g.rule.ResourceNames,
+		APIGroups: apiGroups, Resources: resources, Verbs: verbs, ResourceNames: slices.Clone(g.rule.ResourceNames),
 		Source: g.roleSource, BindingSource: g.bindingSource,
 	}}
 }

@@ -12,12 +12,11 @@ const (
 )
 
 var (
-	// bind on other named roles is the documented way to delegate, so only these names count. A RoleBinding can grant
-	// bind on clusterroles (it allows binding them in its namespace), but not escalate.
-	powerfulRoles   = []string{clusterAdmin, "admin", "edit"}
+	// bind counts on named roles too: any role may be as powerful as cluster-admin. A RoleBinding can grant bind on
+	// clusterroles (it allows binding them in its namespace), but not escalate.
 	rbacBypassProbe = []probe{
-		{group: rbacv1.GroupName, resource: "clusterroles", verbs: []string{"bind"}, names: powerfulRoles},
-		{group: rbacv1.GroupName, resource: "roles", verbs: []string{"bind"}, names: powerfulRoles},
+		{group: rbacv1.GroupName, resource: "clusterroles", verbs: []string{"bind"}},
+		{group: rbacv1.GroupName, resource: "roles", verbs: []string{"bind"}},
 		{group: rbacv1.GroupName, resource: "clusterroles", verbs: []string{"escalate"}, clusterScoped: true},
 		{group: rbacv1.GroupName, resource: "roles", verbs: []string{"escalate"}},
 	}

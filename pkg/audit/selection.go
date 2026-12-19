@@ -9,16 +9,16 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-// Keywords that mark an AI or automation identity. A token must be a whole word of the name; a substring may be
-// anywhere in it.
+// Keywords that mark an AI or automation identity. A token must be a whole word of the name, because it is part of
+// ordinary words (aider of braider, devin of devinfra); a substring may be anywhere in it.
 var (
 	agentTokens = []string{
-		"ai", "llm", "llms", "mcp", "gpt", "rag", "bot", "bots", "ci", "cd", "cicd", "argo", "flux", "n8n",
+		"ai", "rag", "bot", "bots", "ci", "cd", "cicd", "argo", "flux", "n8n", "aider", "devin",
 	}
 	agentSubstrings = []string{
-		"agent", "copilot", "assistant", "openai", "anthropic", "claude", "gemini", "bedrock", "langchain", "langgraph", "crewai",
-		"autogen", "genai", "chatgpt", "automation", "runner", "pipeline", "deployer", "jenkins", "tekton", "atlantis", "terraform",
-		"argocd", "gitlab", "github", "airflow", "workflow",
+		"agent", "llm", "gpt", "mcp", "codex", "cursor", "openhands", "ollama", "copilot", "assistant", "openai", "anthropic",
+		"claude", "gemini", "bedrock", "langchain", "langgraph", "crewai", "autogen", "genai", "automation", "runner", "pipeline",
+		"deployer", "jenkins", "tekton", "atlantis", "terraform", "argocd", "gitlab", "github", "airflow", "workflow",
 	}
 )
 
@@ -66,18 +66,19 @@ func (r *resolver) isWanted(s Subject, opts Options) bool {
 	}
 }
 
-// inNamespace drops the ServiceAccounts of other namespaces and the groups of those ServiceAccounts. Users and other
-// groups have no namespace.
+// inNamespace drops the ServiceAccounts of other namespaces and the groups of those ServiceAccounts, unless a RoleBinding
+// in namespace names them. Users and other groups have no namespace.
 func (r *resolver) inNamespace(namespace string) []Subject {
 	if namespace == "" {
 		return r.subjects
 	}
 	return slices.DeleteFunc(slices.Clone(r.subjects), func(s Subject) bool {
-		if s.Kind == KindServiceAccount {
-			return s.Namespace != namespace
+		home, hasHome := s.Namespace, s.Kind == KindServiceAccount
+		if s.Kind == KindGroup {
+			home, hasHome = strings.CutPrefix(s.Name, groupServiceAccounts+":")
 		}
-		of, isAccountsGroup := strings.CutPrefix(s.Name, groupServiceAccounts+":")
-		return s.Kind == KindGroup && isAccountsGroup && of != namespace
+		return hasHome && home != namespace &&
+			!slices.ContainsFunc(r.bindings[s], func(b *binding) bool { return b.namespace == namespace })
 	})
 }
 
@@ -150,6 +151,7 @@ func (r *resolver) looksLikeAgent(s Subject) bool {
 
 func hasAgentKeyword(text string) bool {
 	text = strings.ToLower(text)
+	text = strings.ReplaceAll(text, "llment", "") // fulfillment, enrollment and installment are not about an LLM
 	if slices.ContainsFunc(agentSubstrings, func(keyword string) bool { return strings.Contains(text, keyword) }) {
 		return true
 	}

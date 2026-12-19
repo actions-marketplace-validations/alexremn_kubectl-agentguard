@@ -71,6 +71,62 @@ func TestAudit_NamespaceLimitsServiceAccountsAndTheirGroupsOnly(t *testing.T) {
 	}
 }
 
+func TestAudit_NamespaceKeepsTheForeignServiceAccountsThatActInIt(t *testing.T) {
+	inA, unrelated, clusterWide, plain := account("b", "ci-bot"), account("b", "other-bot"), account("b", "cluster-bot"), account("b", "web")
+	secrets := rule("", "secrets", "get")
+	snap := snapshot(serviceAccount(inA, nil), serviceAccount(unrelated, nil),
+		grantIn("a", inA, secrets), grantIn("a", plain, secrets), grantIn("b", unrelated, secrets), clusterGrant(clusterWide, secrets))
+
+	byHeuristics := mustAudit(t, snap, Options{Namespace: "a"})
+	assertLines(t, audited(byHeuristics), []string{"ServiceAccount/b/ci-bot"})
+	assertLines(t, briefs(findingOf(byHeuristics.Findings, "AG005", inA)), []string{"a: get on secrets.core"})
+	if byHeuristics.Skipped != 3 {
+		t.Errorf("Skipped = %d, want 3", byHeuristics.Skipped)
+	}
+	assertLines(t, audited(mustAudit(t, snap, Options{Namespace: "a", AllSubjects: true})), []string{"ServiceAccount/b/ci-bot", "ServiceAccount/b/web"})
+}
+
+func TestAudit_NamespaceKeepsTheForeignServiceAccountGroupsThatActInIt(t *testing.T) {
+	inA, unrelated, clusterWide := group("system:serviceaccounts:b"), group("system:serviceaccounts:c"), group("system:serviceaccounts:d")
+	secrets := rule("", "secrets", "get")
+	snap := snapshot(grantIn("a", inA, secrets), grantIn("c", unrelated, secrets), clusterGrant(clusterWide, secrets))
+
+	report := mustAudit(t, snap, Options{Namespace: "a"})
+	assertLines(t, audited(report), []string{inA.String()})
+	assertLines(t, briefs(findingOf(report.Findings, "AG005", inA)), []string{"a: get on secrets.core"})
+}
+
+func TestAudit_ReportsAnInheritedFindingOnTheAccountWhenItsGroupIsFilteredOut(t *testing.T) {
+	bot := account("b", "ci-bot") // audited with -n a because of its binding there; its group is not
+	snap := snapshot(grantIn("a", bot, getPods), clusterGrant(group("system:serviceaccounts:b"), rule("", "secrets", "get")))
+
+	report := mustAudit(t, snap, Options{Namespace: "a"})
+	assertLines(t, audited(report), []string{bot.String()})
+	assertLines(t, briefs(findingOf(report.Findings, "AG005", bot)), []string{"*: get on secrets.core via Group/system:serviceaccounts:b"})
+}
+
+func TestAudit_KeywordHeuristicsKnowTheNamesOfAgentsAndModels(t *testing.T) {
+	want := map[bool][]string{
+		true: {
+			"k8sgpt", "litellm", "vllm", "llms", "llmserver", "autogpt", "mcpserver", "codex-worker", "cursor-bg", "openhands", "aider", "my-aider",
+			"devin", "devin-runs", "ollama", "ai", "rag-api", "bots", "ci", "cd", "cicd", "argo", "flux", "n8n",
+		},
+		false: {
+			"paid-service", "storage", "cdn-proxy", "braider", "raider", "devinfra", "fulfillment", "enrollment-api", "installments", "robotics",
+			"cargo", "influx", "social", "fragment", "maintain",
+		},
+	}
+	for selected, names := range want {
+		for _, name := range names {
+			sa := account("shop", name)
+			got := slices.Contains(audited(mustAudit(t, snapshot(serviceAccount(sa, nil)), Options{})), sa.String())
+			if got != selected {
+				t.Errorf("%s: selected = %v, want %v", name, got, selected)
+			}
+		}
+	}
+}
+
 func TestAudit_AlwaysSelectsTheBroadIdentities(t *testing.T) {
 	broad := []Subject{
 		user("system:anonymous"), group("system:authenticated"), group("system:masters"), group("system:serviceaccounts"),

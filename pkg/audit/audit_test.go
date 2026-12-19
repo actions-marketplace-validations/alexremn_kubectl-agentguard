@@ -74,14 +74,72 @@ func TestAudit_NamedSubjectsKeepTheirInheritedFindings(t *testing.T) {
 
 func TestAudit_OnlyCountsWhatItReports(t *testing.T) {
 	snap := snapshot(clusterGrant(agent, rule("", "secrets", "get"), rule("", "namespaces", "delete")), serviceAccount(account("agents", "idle-agent"), nil),
-		grantIn("agents", account("agents", "runner"), rule("batch", "jobs", "create")))
+		grantIn("build", account("build", "runner"), rule("batch", "jobs", "create")))
 	want := []SubjectResult{
 		{Subject: agent, BlastRadius: SeverityHigh, Findings: 2},
 		{Subject: account("agents", "idle-agent"), BlastRadius: SeverityLow},
-		{Subject: account("agents", "runner"), BlastRadius: SeverityMedium}, // no finding, but it can run pods as other accounts
+		{Subject: account("build", "runner"), BlastRadius: SeverityMedium}, // no finding, but it can run pods
 	}
 	if got := mustAudit(t, snap, Options{}).Subjects; !slices.Equal(got, want) {
 		t.Errorf("subjects = %+v, want %+v", got, want)
+	}
+}
+
+func TestBlastRadius_CountsWhatAnEscalationPathReaches(t *testing.T) {
+	runsPods := grantIn("agents", agent, rule("", "pods", "create"))
+	tests := []struct {
+		name string
+		opts []option
+		want Severity
+	}{
+		{"nobody to become", []option{runsPods}, SeverityMedium},
+		{"a harmless neighbour", []option{runsPods, clusterGrant(account("agents", "web"), getPods)}, SeverityMedium},
+		{"a neighbour with a HIGH finding", []option{runsPods, clusterGrant(account("agents", "web"), rule("", "secrets", "get"))}, SeverityHigh},
+		{"a neighbour with cluster-admin", []option{offline, runsPods, clusterBinding("root", "cluster-admin", account("agents", "victim"))}, SeverityCritical},
+		{"cluster-admin in a namespace out of reach", []option{offline, runsPods, clusterBinding("root", "cluster-admin", account("other", "victim"))}, SeverityMedium},
+		{
+			"one hop only: the neighbour can become someone else, but has no finding itself",
+			[]option{
+				offline, runsPods, grantIn("other", account("agents", "web"), rule("", "pods", "create")),
+				clusterBinding("root", "cluster-admin", account("other", "victim")),
+			},
+			SeverityMedium,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := snapshot(tt.opts...)
+			report, explanation := mustAudit(t, snap, Options{AllSubjects: true}), mustExplain(t, snap, agent)
+			if got := blastRadiusOf(t, report, agent); got != tt.want || explanation.BlastRadius != tt.want {
+				t.Errorf("blast radius in audit = %s, in explain = %s, want %s", got, explanation.BlastRadius, tt.want)
+			}
+			if len(ruleIDs(report.Findings, agent)) != 0 || len(explanation.Findings) != 0 {
+				t.Errorf("a reachable account must not create a finding: %+v", explanation.Findings)
+			}
+		})
+	}
+}
+
+func TestResults_ShareNoMemory(t *testing.T) {
+	// One role through two bindings: every list below comes from the same rule.
+	web := account("agents", "web")
+	snap := snapshot(clusterRole("shared", rule("apps", "statefulsets", "delete", "db"), rbacv1.PolicyRule{NonResourceURLs: []string{"/metrics"}, Verbs: []string{"get"}}),
+		clusterBinding("a", "shared", agent, web), clusterBinding("b", "shared", agent))
+
+	findings := mustAudit(t, snap, Options{AllSubjects: true}).Findings
+	findingOf(findings, "AG006", agent).Evidence[0].ResourceNames[0] = "changed"
+	if got := findingOf(findings, "AG006", web).Evidence[0].ResourceNames[0]; got != "db" {
+		t.Errorf("changing the evidence of one subject changed another's: %q", got)
+	}
+
+	p := mustExplain(t, snap, agent).Permissions // sorted: both rules through binding a, then both through b
+	p[0].NonResourceURLs[0] = "changed"
+	for _, list := range [][]string{p[0].Verbs, p[1].APIGroups, p[1].Resources, p[1].ResourceNames, p[1].Verbs} {
+		list[0] = "changed"
+	}
+	if p[2].NonResourceURLs[0] != "/metrics" || p[2].Verbs[0] != "get" ||
+		p[3].APIGroups[0] != "apps" || p[3].Resources[0] != "statefulsets" || p[3].ResourceNames[0] != "db" || p[3].Verbs[0] != "delete" {
+		t.Errorf("changing one permission changed another: %+v", p[2:])
 	}
 }
 

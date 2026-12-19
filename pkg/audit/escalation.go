@@ -93,20 +93,23 @@ func samePath(a, b *grant) bool {
 func describeImpersonation(_ string, grants []grant, hits []hit) string {
 	whom := make([]string, 0, len(hits))
 	for i := range hits {
-		text := hits[i].probe.resource
-		if names := grants[hits[i].grant].rule.ResourceNames; len(names) > 0 {
-			text += " named " + strings.Join(names, ", ")
-		}
-		whom = append(whom, text)
+		whom = append(whom, describeTarget(grants, &hits[i]))
 	}
 	return "can impersonate " + strings.Join(sortedUnique(whom), ", ")
 }
 
-func describeBypass(_ string, _ []grant, hits []hit) string {
+// describeTarget is the probed resource, with the names the grant is limited to.
+func describeTarget(grants []grant, h *hit) string {
+	if names := grants[h.grant].rule.ResourceNames; len(names) > 0 {
+		return h.probe.resource + " named " + strings.Join(names, ", ")
+	}
+	return h.probe.resource
+}
+
+func describeBypass(_ string, grants []grant, hits []hit) string {
 	how := make([]string, 0, len(hits))
 	for i := range hits {
-		p := &hits[i].probe
-		how = append(how, p.verbs[0]+" on "+p.resource) // these probes ask about one verb each
+		how = append(how, hits[i].probe.verbs[0]+" on "+describeTarget(grants, &hits[i])) // these probes ask about one verb each
 	}
 	return "can grant itself more RBAC permissions (" + strings.Join(sortedUnique(how), ", ") + ")"
 }

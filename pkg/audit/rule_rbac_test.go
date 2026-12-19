@@ -74,11 +74,8 @@ func TestAG004_BindAndEscalate(t *testing.T) {
 		{"bind on clusterroles", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind"))}, []string{"*: bind on clusterroles." + rbacGroup}},
 		{"bind on clusterroles through a RoleBinding works in that namespace", []option{clusterRoleIn("agents", agent, rule(rbacGroup, "clusterroles", "bind"))}, []string{"agents: bind on clusterroles." + rbacGroup}},
 		{"bind on roles", []option{grantIn("agents", agent, rule(rbacGroup, "roles", "bind"))}, []string{"agents: bind on roles." + rbacGroup}},
-		{"bind limited to a harmless role", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind", "view", "app-reader"))}, nil},
-		{"bind limited to a harmless namespaced role", []option{grantIn("agents", agent, rule(rbacGroup, "roles", "bind", "app-reader"))}, nil},
-		{"bind limited to names that include admin", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind", "view", "admin"))}, []string{"*: bind on clusterroles." + rbacGroup + " named admin,view"}},
-		{"bind limited to edit", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind", "edit"))}, []string{"*: bind on clusterroles." + rbacGroup + " named edit"}},
-		{"bind limited to cluster-admin", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind", "cluster-admin"))}, []string{"*: bind on clusterroles." + rbacGroup + " named cluster-admin"}},
+		{"bind limited to named clusterroles", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind", "view", "app-reader"))}, []string{"*: bind on clusterroles." + rbacGroup + " named app-reader,view"}},
+		{"bind limited to a named role", []option{grantIn("agents", agent, rule(rbacGroup, "roles", "bind", "app-reader"))}, []string{"agents: bind on roles." + rbacGroup + " named app-reader"}},
 		{"bind on bindings has no effect", []option{clusterGrant(agent, rule(rbacGroup, "rolebindings,clusterrolebindings", "bind"))}, nil},
 		{"bind in the core group has no effect", []option{clusterGrant(agent, rule("", "roles", "bind"))}, nil},
 		{"escalate on roles", []option{grantIn("agents", agent, rule(rbacGroup, "roles", "escalate"))}, []string{"agents: escalate on roles." + rbacGroup}},
@@ -86,7 +83,7 @@ func TestAG004_BindAndEscalate(t *testing.T) {
 		{"escalate on clusterroles through a RoleBinding has no effect", []option{clusterRoleIn("agents", agent, rule(rbacGroup, "clusterroles", "escalate"))}, nil},
 		{"escalate on a named role counts", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "escalate", "view"))}, []string{"*: escalate on clusterroles." + rbacGroup + " named view"}},
 		{"writing roles without escalate", []option{clusterGrant(agent, rule(rbacGroup, "roles,clusterroles,rolebindings", "create,update,patch"))}, nil},
-		{"wildcard verb on a harmless named role is still escalate", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "*", "view"))}, []string{"*: * on clusterroles." + rbacGroup + " named view"}},
+		{"wildcard verb on a named role", []option{clusterGrant(agent, rule(rbacGroup, "clusterroles", "*", "view"))}, []string{"*: * on clusterroles." + rbacGroup + " named view"}},
 		{"full wildcard belongs to AG003", []option{clusterGrant(agent, fullWildcard)}, nil},
 		{"inherited through a group", []option{clusterGrant(group("system:authenticated"), rule(rbacGroup, "roles", "escalate"))}, []string{"*: escalate on roles." + rbacGroup + " via Group/system:authenticated"}},
 	})
@@ -133,6 +130,9 @@ func TestAG004_MessageNamesEveryKindOfEscalation(t *testing.T) {
 	assertMessage(t, "can bypass the RBAC escalation check: bind on clusterroles (API group rbac.authorization.k8s.io) cluster-wide, "+
 		"through ClusterRoleBinding/binding-0 to ClusterRole/role-0",
 		"AG004", clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind")))
+	assertMessage(t, "can bypass the RBAC escalation check: bind on clusterroles (API group rbac.authorization.k8s.io) named app-admin in namespace agents, "+
+		"through RoleBinding/agents/binding-0 to ClusterRole/role-0",
+		"AG004", clusterRoleIn("agents", agent, rule(rbacGroup, "clusterroles", "bind", "app-admin")))
 	assertMessage(t, "can impersonate other identities and change admission webhooks: "+
 		"delete on mutatingwebhookconfigurations (API group admissionregistration.k8s.io) cluster-wide, "+
 		"through ClusterRoleBinding/binding-0 to ClusterRole/role-0 (and 1 more grant)",

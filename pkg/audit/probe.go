@@ -16,9 +16,8 @@ type probe struct {
 	group         string
 	resource      string // "resource" or "resource/subresource"
 	verbs         []string
-	unnamed       bool     // asks about arbitrary objects: a rule limited to resourceNames does not match
-	names         []string // a rule limited to resourceNames matches only when it lists one of these
-	clusterScoped bool     // the resource has no namespace, so a RoleBinding cannot grant it
+	unnamed       bool // asks about arbitrary objects: a rule limited to resourceNames does not match
+	clusterScoped bool // the resource has no namespace, so a RoleBinding cannot grant it
 }
 
 // hit is a probe that a grant answered with yes, with the entries of the grant's rule that did it.
@@ -68,9 +67,6 @@ func (p probe) verbsUnder(resourceNames []string) []string {
 		return p.verbs
 	}
 	if p.unnamed {
-		return nil
-	}
-	if len(p.names) > 0 && !slices.ContainsFunc(p.names, func(n string) bool { return slices.Contains(resourceNames, n) }) {
 		return nil
 	}
 	isSubresource := strings.Contains(p.resource, "/")

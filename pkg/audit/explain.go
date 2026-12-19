@@ -2,6 +2,7 @@ package audit
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/alexremn/kubectl-agentguard/pkg/eks"
 	"github.com/alexremn/kubectl-agentguard/pkg/kube"
@@ -18,18 +19,18 @@ func Explain(snap *kube.Snapshot, iam *eks.Inventory, subject Subject) (*Explana
 		return nil, fmt.Errorf("%w: %s", ErrSubjectNotFound, subject)
 	}
 	a := r.assess(subject, r.iamViolations(iam)[subject])
-	r.addTargets(subject, a.paths)
 	e := &Explanation{
 		Subject: subject, BlastRadius: a.blastRadius, Permissions: []Permission{}, EscalationPaths: a.paths,
-		Findings: r.findings(&a, false), Workloads: []kube.ObjectRef{},
+		Findings: r.findings(&a, nil), Workloads: []kube.ObjectRef{},
 		Warnings: r.collectWarnings(snap, iam, r.iamWarnings(iam, []Subject{subject})),
 	}
 	grants := r.grants(subject)
 	for i := range grants {
 		g := &grants[i]
 		e.Permissions = append(e.Permissions, Permission{
-			Scope: g.scope(), Binding: g.binding, Role: g.role, Via: g.via, APIGroups: g.rule.APIGroups, Resources: g.rule.Resources,
-			ResourceNames: g.rule.ResourceNames, NonResourceURLs: g.rule.NonResourceURLs, Verbs: append([]string{}, g.rule.Verbs...),
+			Scope: g.scope(), Binding: g.binding, Role: g.role, Via: g.via,
+			APIGroups: slices.Clone(g.rule.APIGroups), Resources: slices.Clone(g.rule.Resources), ResourceNames: slices.Clone(g.rule.ResourceNames),
+			NonResourceURLs: slices.Clone(g.rule.NonResourceURLs), Verbs: append([]string{}, g.rule.Verbs...),
 		})
 	}
 	for _, w := range r.workloads[subject] {

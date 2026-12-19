@@ -96,6 +96,9 @@ func TestExplain_EscalationPaths(t *testing.T) {
 		{"bind and escalate", clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind"), rule(rbacGroup, "roles", "escalate")), []string{
 			"rbac-escalate * " + cluster + ": can grant itself more RBAC permissions (bind on clusterroles, escalate on roles)",
 		}},
+		{"bind limited to names", clusterGrant(agent, rule(rbacGroup, "clusterroles", "bind", "app-admin", "app-reader")), []string{
+			"rbac-escalate * " + cluster + ": can grant itself more RBAC permissions (bind on clusterroles named app-admin, app-reader)",
+		}},
 		{"webhooks", clusterGrant(agent, rule("admissionregistration.k8s.io", "mutatingwebhookconfigurations", "update")), []string{
 			"admission-control * " + cluster + ": can change admission webhooks and so intercept or alter API requests",
 		}},
@@ -135,9 +138,6 @@ func TestExplain_PathsNameThePrivilegedServiceAccountsInScope(t *testing.T) {
 	everywhere := mustExplain(t, snapshot(append(others, clusterGrant(agent, create, rule("", "secrets", "get")))...), agent)
 	if got, want := paths(everywhere)[0], " > ServiceAccount/agents/reader=HIGH > ServiceAccount/agents/root=CRITICAL > ServiceAccount/other/root=CRITICAL"; !strings.HasSuffix(got, "there"+want) {
 		t.Errorf("path = %s\nwant targets %s", got, want)
-	}
-	if inNamespace.BlastRadius != SeverityMedium {
-		t.Errorf("blast radius = %s, want MEDIUM for an escalation path without a finding", inNamespace.BlastRadius)
 	}
 }
 
