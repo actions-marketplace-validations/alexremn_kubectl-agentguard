@@ -25,7 +25,7 @@ func Load(dir string) (*Inventory, error) {
 		return nil, fmt.Errorf("no *.tf, *.tofu or *.json files found in %s", dir)
 	}
 	for _, files := range scopes {
-		s := &scope{inv: inv}
+		s := &scope{inv: inv, links: map[link]bool{}, policyARNs: map[string]bool{}}
 		if err := s.load(files); err != nil {
 			return nil, err
 		}
@@ -125,6 +125,14 @@ type scope struct {
 	inv          *Inventory
 	roles        []*Role
 	associations []namedAssociation
+	links        map[link]bool
+	attachments  []attachment    // in JSON files, of policies that may be anywhere in the directory
+	policyARNs   map[string]bool // of the managed policies in JSON files
+}
+
+// attachment is a managed policy of a role, by its ARN.
+type attachment struct {
+	file, role, arn string
 }
 
 // namedAssociation is an association whose role may be known only by name until the whole directory is read.
@@ -146,15 +154,19 @@ func (s *scope) load(files []string) error {
 			return err
 		}
 	}
+	for _, a := range s.attachments {
+		if !s.policyARNs[a.arn] {
+			s.inv.warnf("%s: role %q: policy_arn (%s) does not name a policy of this directory; not audited", a.file, a.role, a.arn)
+		}
+	}
 	s.mergeRoles()
 	s.linkAssociations()
 	return nil
 }
 
-// mergeRoles joins the roles of the directory that were read in parts: "aws iam" prints the trust policy and
-// the role policies with separate commands. Two trust policies, however, are two roles (say, of two accounts).
-// It is not known which of them a part without a trust policy belongs to, so it is audited under each, apart
-// from their own policies: neither trust policy and no Deny of one role may vouch for the other.
+// mergeRoles gives a trust policy to the roles that were read without one: "aws iam" prints the trust policy and
+// the role policies with separate commands. Two trust policies of one name, however, are two roles (say, of two
+// accounts), and it is not known which of them such a part belongs to, so it is audited under each.
 func (s *scope) mergeRoles() {
 	var whole, parts []*Role
 	for _, role := range s.roles {
@@ -165,36 +177,24 @@ func (s *scope) mergeRoles() {
 		}
 	}
 	s.roles = slices.Clone(whole)
-	withoutTrust := map[string]*Role{}
 	for _, part := range parts {
 		candidates := rolesNamed(whole, part.Name)
 		if len(candidates) == 0 {
-			if known := withoutTrust[part.Name]; known != nil {
-				candidates = []*Role{known}
-			}
-		}
-		switch len(candidates) {
-		case 0:
-			withoutTrust[part.Name] = part
 			s.roles = append(s.roles, part)
-		case 1:
-			candidates[0].Policies = append(candidates[0].Policies, part.Policies...)
-		default:
-			s.addAmbiguous(part, candidates)
+			continue
 		}
-	}
-}
-
-func (s *scope) addAmbiguous(part *Role, candidates []*Role) {
-	if len(part.Policies) == 0 {
-		return
-	}
-	s.inv.warnf("%s: role %q is ambiguous: %d roles of this directory have that name; its policies are audited under each of them",
-		part.Source.File, part.Name, len(candidates))
-	for _, role := range candidates {
-		s.roles = append(s.roles, &Role{
-			Name: role.Name, Address: role.Address, Trust: role.Trust, Policies: part.Policies, Source: part.Source,
-		})
+		if len(part.Policies) == 0 {
+			continue
+		}
+		if len(candidates) > 1 {
+			s.inv.warnf("%s: role %q is ambiguous: %d roles of this directory have that name; its policies are audited under each of them",
+				part.Source.File, part.Name, len(candidates))
+		}
+		for _, role := range candidates {
+			s.roles = append(s.roles, &Role{
+				Name: role.Name, Address: role.Address, Trust: role.Trust, Policies: part.Policies, Source: part.Source,
+			})
+		}
 	}
 }
 

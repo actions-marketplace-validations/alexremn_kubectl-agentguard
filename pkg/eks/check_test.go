@@ -76,16 +76,26 @@ func TestCheck_MatchesTheActionsAStatementAllows(t *testing.T) {
 	}
 }
 
-func TestCheck_AppliesADenyToEveryPolicyOfTheSameRoleOnly(t *testing.T) {
-	allowing := &Document{Name: "allow", Statements: []Statement{allow(passRole)}}
+// Whether a role really has another policy, with its Deny, cannot be told from the files.
+func TestCheck_ADenyCoversOnlyItsOwnDocument(t *testing.T) {
 	denying := &Document{Name: "deny", Statements: []Statement{deny(passRole)}}
-	role := &Role{Name: "denied", Policies: []*Document{allowing, denying}}
-
-	if got := Check(&Inventory{Roles: []*Role{role}}); len(got) != 0 {
-		t.Errorf("the Deny of the role's other policy was not applied: %q", summaries(got))
+	both := &Document{Name: "both", Statements: []Statement{allow(passRole), deny(passRole)}}
+	partlyRead := &Document{Name: "partly read", Statements: both.Statements, Incomplete: true} // the rest may override the Deny
+	tests := []struct {
+		name     string
+		policies []*Document
+		want     int
+	}{
+		{"in the same document", []*Document{both}, 0},
+		{"in another policy of the role", []*Document{{Name: "allow", Statements: []Statement{allow(passRole)}}, denying}, 1},
+		{"in a document that is not known completely", []*Document{partlyRead}, 1},
 	}
-	if got := Check(&Inventory{Unattached: []*Document{allowing, denying}}); len(got) != 1 {
-		t.Errorf("a Deny of another unattached policy must not count: %q", summaries(got))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := Check(&Inventory{Roles: []*Role{{Name: "agent", Policies: tt.policies}}}); len(got) != tt.want {
+				t.Errorf("violations = %q, want %d", summaries(got), tt.want)
+			}
+		})
 	}
 }
 
@@ -125,6 +135,12 @@ func TestCheck_AcceptsOnlyConditionsThatRequireTheTags(t *testing.T) {
 
 		{name: "variable in only one of the resources", resources: []string{"arn:aws:iam::1:role/${aws:PrincipalTag/kubernetes-namespace}/*", "*"},
 			conditions: []Condition{pin("StringEquals", cluster, "c")}, missing: []string{"kubernetes-namespace"}},
+		{name: "variables in what the caller says about itself", conditions: []Condition{
+			pin("StringEquals", "aws:UserAgent", "${aws:PrincipalTag/eks-cluster-name}"), pin("StringEquals", "AWS:referer", "${aws:PrincipalTag/kubernetes-namespace}"),
+		}, missing: []string{"eks-cluster-name", "kubernetes-namespace"}},
+		{name: "variables in tags that the caller chooses", conditions: []Condition{
+			pin("StringEquals", "aws:RequestTag/cluster", "${aws:PrincipalTag/eks-cluster-name}"), pin("ForAnyValue:StringEquals", "aws:TagKeys", "${aws:PrincipalTag/kubernetes-namespace}"),
+		}, missing: []string{"eks-cluster-name", "kubernetes-namespace"}},
 		{name: "variable in only one of the condition values", conditions: []Condition{
 			pin("StringEquals", "iam:ResourceTag/ns", "${aws:PrincipalTag/kubernetes-namespace}", "shared"), pin("StringEquals", cluster, "c"),
 		}, missing: []string{"kubernetes-namespace"}},
@@ -192,7 +208,8 @@ func TestCheck_AcceptsOnlyConditionsThatRequireTheTags(t *testing.T) {
 }
 
 func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
-	const oidc = "arn:aws:iam::123456789012:oidc-provider/oidc.eks.eu-west-1.amazonaws.com/id/X"
+	const provider = "arn:aws:iam::123456789012:oidc-provider/"
+	const oidc = provider + "oidc.eks.eu-west-1.amazonaws.com/id/X"
 	podIdentity := func(conditions ...Condition) Statement {
 		return Statement{Effect: "Allow", Principals: map[string][]string{"Service": {"pods.eks.amazonaws.com"}}, Conditions: conditions}
 	}
@@ -263,6 +280,33 @@ func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
 			s.Actions = []string{Unknown}
 		})}, "other"},
 		{"not found", nil, "none"},
+		{"GitHub Actions, which no pod can get a token from", []Statement{trusts("Federated", provider+"token.actions.githubusercontent.com")}, ""},
+		{"CircleCI, whose provider has a path", []Statement{trusts("Federated", provider+"oidc.circleci.com/org/1")}, ""},
+		{"GitHub Actions in an account that Terraform names", []Statement{with(trusts("Federated", "arn:aws:iam::"+Unknown+":oidc-provider/token.actions.githubusercontent.com"), func(s *Statement) {
+			s.Actions = []string{Unknown}
+		})}, ""},
+		{"a provider that Terraform creates, with the claim of GitHub Actions", []Statement{with(trusts("Federated", Unknown), func(s *Statement) {
+			s.Actions = []string{"sts:AssumeRoleWithWebIdentity"}
+			s.Conditions = []Condition{{Operator: "StringLike", Key: "token.actions.githubusercontent.com:sub", Values: []string{"repo:acme/shop:*"}}}
+		})}, ""},
+		{"the claim of GitHub Actions only if it is there", []Statement{with(trusts("Federated", Unknown), func(s *Statement) {
+			s.Actions = []string{"sts:AssumeRoleWithWebIdentity"}
+			s.Conditions = []Condition{{Operator: "StringLikeIfExists", Key: "token.actions.githubusercontent.com:sub", Values: []string{"repo:acme/shop:*"}}}
+		})}, "irsa"},
+		{"any but the claim of GitHub Actions", []Statement{with(trusts("Federated", Unknown), func(s *Statement) {
+			s.Actions = []string{"sts:AssumeRoleWithWebIdentity"}
+			s.Conditions = []Condition{{Operator: "StringNotLike", Key: "token.actions.githubusercontent.com:sub", Values: []string{"repo:acme/shop:*"}}}
+		})}, "irsa"},
+		{"a claim of another host", []Statement{with(trusts("Federated", Unknown), func(s *Statement) {
+			s.Actions = []string{"sts:AssumeRoleWithWebIdentity"}
+			s.Conditions = []Condition{{Operator: "StringLike", Key: "oidc.example.org:sub", Values: []string{"repo:acme/shop:*"}}}
+		})}, "irsa"},
+		{"a host that only starts like a CI service", []Statement{trusts("Federated", provider+"gitlab.com.example.org")}, "irsa"},
+		{"another OIDC provider", []Statement{trusts("Federated", provider+"oidc.example.org/cluster")}, "irsa"},
+		{"GitHub Actions and EKS in one statement", []Statement{with(trusts("Federated", oidc), func(s *Statement) {
+			s.Principals["Federated"] = append(s.Principals["Federated"], provider+"token.actions.githubusercontent.com")
+		})}, "irsa"},
+		{"GitLab next to open Pod Identity", []Statement{trusts("Federated", provider+"gitlab.com"), podIdentity()}, "other"},
 
 		{"pinned Pod Identity and EC2", []Statement{pinnedPodIdentity, ec2}, "other"},
 		{"EC2 and pinned Pod Identity", []Statement{ec2, pinnedPodIdentity}, "other"},

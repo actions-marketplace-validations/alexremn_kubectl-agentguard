@@ -56,20 +56,19 @@ func Check(inv *Inventory) []Violation {
 	return violations
 }
 
-// checkPolicies checks policies that apply together: an unconditional Deny in one covers all of them.
+// checkPolicies checks the policies of one role, or one that has no role. A Deny covers only its own document: whether
+// the role really has another one cannot be told from the files (count, a file that is not deployed, another account).
 func checkPolicies(policies []*Document, role *Role, trust string) []Violation {
-	actions := slices.DeleteFunc(slices.Clone(dangerousActions), func(action string) bool {
-		return slices.ContainsFunc(policies, func(d *Document) bool { return denies(d, action) })
-	})
 	var violations []Violation
 	for _, document := range policies {
+		possible := slices.DeleteFunc(slices.Clone(dangerousActions), func(action string) bool { return denies(document, action) })
 		for i := range document.Statements {
 			s := &document.Statements[i]
 			missing := missingTags(s)
 			if s.Effect != "Allow" || len(missing) == 0 {
 				continue
 			}
-			allowed := slices.DeleteFunc(slices.Clone(actions), func(action string) bool { return !covers(s, action) })
+			allowed := slices.DeleteFunc(slices.Clone(possible), func(action string) bool { return !covers(s, action) })
 			if len(allowed) == 0 {
 				continue
 			}
@@ -81,9 +80,10 @@ func checkPolicies(policies []*Document, role *Role, trust string) []Violation {
 	return violations
 }
 
-// denies reports whether the document denies the action always and everywhere.
+// denies reports whether the document denies the action always and everywhere. In one that is not known completely,
+// another statement may override the Deny.
 func denies(document *Document, action string) bool {
-	return slices.ContainsFunc(document.Statements, func(s Statement) bool {
+	return !document.Incomplete && slices.ContainsFunc(document.Statements, func(s Statement) bool {
 		everywhere := s.Resources == nil || slices.Contains(s.Resources, "*")
 		return s.Effect == "Deny" && len(s.Conditions) == 0 && everywhere && covers(&s, action)
 	})
@@ -152,9 +152,7 @@ func pinsTag(s *Statement, tag string) bool {
 		return true
 	}
 	return slices.ContainsFunc(s.Conditions, func(c Condition) bool {
-		// A condition on a tag of the session compares the session with itself.
-		onSession := strings.HasPrefix(strings.ToLower(c.Key), strings.ToLower(principalTagPrefix))
-		return isPositive(c.Operator) && !onSession && allHaveVariable(c.Values)
+		return isPositive(c.Operator) && !isChosenByCaller(c.Key) && allHaveVariable(c.Values)
 	})
 }
 
@@ -211,6 +209,14 @@ func possibleWildcards(s *Statement) []string {
 	return keys
 }
 
+// isChosenByCaller reports whether a condition key is about the session or the request and not about the resource. The
+// session always matches its own tags, and the caller sets the tags and headers of a request.
+func isChosenByCaller(key string) bool {
+	key = strings.ToLower(key)
+	return slices.Contains([]string{"aws:useragent", "aws:referer", "aws:tagkeys"}, key) ||
+		strings.HasPrefix(key, strings.ToLower(principalTagPrefix)) || strings.HasPrefix(key, strings.ToLower(requestTagPrefix))
+}
+
 // isPositive reports whether a condition operator is false for a request without the key. The IfExists,
 // ForAllValues and Not variants are true for it, and Null does not look at the value.
 func isPositive(operator string) bool {
@@ -259,6 +265,9 @@ func classifyTrust(trust *Document) (kind string, accepted bool) {
 // mayTrustEKS reports whether a pod may get the role by a statement that does not name EKS: everybody may, or
 // the principals are not known well enough to rule it out.
 func mayTrustEKS(s *Statement) bool {
+	if requiresCIToken(s) {
+		return false
+	}
 	if len(s.Principals) == 0 { // NotPrincipal
 		return true
 	}
@@ -275,7 +284,7 @@ func mayTrustEKS(s *Statement) bool {
 				return strings.HasPrefix(id, "ec2.") || matchWildcard(strings.ReplaceAll(id, Unknown, "*"), podIdentityPrincipal)
 			}
 		case "Federated": // trustsOIDC knows an OIDC provider by the action
-			isPossible = func(id string) bool { return !isKnown(id) && countUnknown(s.Actions) > 0 }
+			isPossible = func(id string) bool { return !isKnown(id) && !isCIProvider(id) && countUnknown(s.Actions) > 0 }
 		default:
 			return true
 		}
@@ -305,12 +314,34 @@ func pinsRequestTags(s *Statement) bool {
 		(requiresKey(s, requestTagPrefix+clusterTag) || requiresKey(s, requestTagPrefix+clusterARNTag))
 }
 
-// trustsOIDC reports whether the statement trusts an OIDC provider. A provider that Terraform creates in the
-// same run has no static ARN; the web-identity action then tells it from a SAML provider.
+const oidcProvider = "oidc-provider/" // in the ARN of one, before its host
+
+// ciProviders are the hosts of CI services that issue OIDC tokens to their own jobs only, never to a pod.
+var ciProviders = []string{
+	"token.actions.githubusercontent.com", "gitlab.com", "app.terraform.io", "oidc.circleci.com", "agent.buildkite.com", "api.bitbucket.org",
+}
+
+func isCIProvider(provider string) bool {
+	_, url, _ := strings.Cut(provider, oidcProvider)
+	host, _, _ := strings.Cut(url, "/")
+	return slices.Contains(ciProviders, host)
+}
+
+// requiresCIToken reports whether the statement holds only for a token of a CI service: it requires a value for one of
+// the keys that only such a token has. It tells when the provider is a reference to a Terraform resource.
+func requiresCIToken(s *Statement) bool {
+	return slices.ContainsFunc(s.Conditions, func(c Condition) bool {
+		host, claim, _ := strings.Cut(strings.ToLower(c.Key), ":")
+		return isPositive(c.Operator) && len(c.Values) > 0 && claim != "" && slices.Contains(ciProviders, host)
+	})
+}
+
+// trustsOIDC reports whether the statement trusts an OIDC provider that could be the one of a cluster. A provider
+// that Terraform creates in the same run has no static ARN; the web-identity action then tells it from a SAML provider.
 func trustsOIDC(s *Statement) bool {
-	return slices.ContainsFunc(s.Principals["Federated"], func(provider string) bool {
-		return strings.Contains(provider, "oidc-provider/") ||
-			(!isKnown(provider) && covers(s, "sts:AssumeRoleWithWebIdentity"))
+	return !requiresCIToken(s) && slices.ContainsFunc(s.Principals["Federated"], func(provider string) bool {
+		return !isCIProvider(provider) && (strings.Contains(provider, oidcProvider) ||
+			(!isKnown(provider) && covers(s, "sts:AssumeRoleWithWebIdentity")))
 	})
 }
 

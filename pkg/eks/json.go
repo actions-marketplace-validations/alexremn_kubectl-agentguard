@@ -100,6 +100,21 @@ func (f *jsonFile) walk(v any, role *Role) {
 				return
 			}
 		}
+		if arn, ok := v["PolicyArn"].(string); ok && role != nil { // in AttachedManagedPolicies
+			f.attach(role, arn)
+		}
+		// "aws iam list-attached-role-policies" does not print whose policies they are.
+		if attached, ok := v["AttachedPolicies"].([]any); ok && role == nil {
+			for _, item := range attached {
+				entry, _ := item.(map[string]any)
+				if arn, ok := entry["PolicyArn"].(string); ok {
+					f.attach(nil, arn)
+				}
+			}
+		}
+		if arn, ok := v["Arn"].(string); ok && v["PolicyVersionList"] != nil {
+			f.policyARNs[arn] = true
+		}
 		trust := ""
 		if name, ok := v["RoleName"].(string); ok && name != "" {
 			role, trust = f.role(name), "AssumeRolePolicyDocument"
@@ -133,18 +148,32 @@ func (f *jsonFile) addResource(resourceType, address string, values map[string]a
 			role.Address = address // all there is to tell the role by
 		}
 		f.within(".assume_role_policy", func() { f.addTrust(role, values["assume_role_policy"], address) })
+		for _, arn := range stringList(values["managed_policy_arns"]) {
+			f.attach(role, arn)
+		}
 		f.walkMembers(values, role, "assume_role_policy")
-	case "aws_iam_role_policy", "aws_iam_policy":
+	case "aws_iam_role_policy", "aws_iam_policy", "aws_iam_user_policy", "aws_iam_group_policy":
 		if name := text("role"); name != "" {
 			role = f.role(name)
 		}
 		f.within(".policy", func() {
 			if raw, ok := asPolicy(values["policy"]); ok {
 				f.addPolicy(raw, role)
+				f.policyARNs[text("arn")] = true
 			} else {
 				f.warnUnresolved(address, "")
 			}
 		})
+	case "aws_iam_role_policy_attachment":
+		f.attachAll([]string{text("role")}, stringList(values["policy_arn"]))
+	case "aws_iam_role_policy_attachments_exclusive":
+		f.attachAll([]string{text("role_name")}, stringList(values["policy_arns"]))
+	case "aws_iam_policy_attachment":
+		names := stringList(values["roles"])
+		if _, isKnown := values["roles"]; !isKnown {
+			names = []string{""}
+		}
+		f.attachAll(names, stringList(values["policy_arn"]))
 	case "aws_eks_pod_identity_association":
 		f.associations = append(f.associations, namedAssociation{
 			Association: Association{
@@ -154,9 +183,43 @@ func (f *jsonFile) addResource(resourceType, address string, values map[string]a
 			label:    f.location() + ": " + address,
 		})
 	default:
+		if slices.Contains(unsupportedKinds, resourceType) {
+			f.inv.warnf("%s: %s: "+unsupported, f.source.File, address, resourceType)
+		}
 		return false
 	}
 	return true
+}
+
+// attachAll attaches managed policies to roles; a role is "" or Unknown when its name is only known after apply.
+func (f *jsonFile) attachAll(names, arns []string) {
+	for _, name := range names {
+		var role *Role
+		if name != "" && isKnown(name) {
+			role = f.role(name)
+		}
+		for _, arn := range arns {
+			f.attach(role, arn)
+		}
+	}
+}
+
+// attach links a managed policy to role, or keeps it as unattached when role is nil. Of a customer managed policy
+// only its absence is of interest: it is audited where the input has it. An ARN that is only known after apply
+// belongs to a policy of the same plan.
+func (f *jsonFile) attach(role *Role, arn string) {
+	document := managedPolicy(arn, f.source)
+	switch {
+	case !isKnown(arn):
+	case document == nil:
+		name := ""
+		if role != nil {
+			name = role.Name
+		}
+		f.attachments = append(f.attachments, attachment{file: f.source.File, role: name, arn: arn})
+	default:
+		f.link(role, document)
+	}
 }
 
 // role returns the role of that name in this file.

@@ -135,9 +135,10 @@ func TestLoadAndCheck_ReportTheUnpinnedStatementsOfEachFixture(t *testing.T) {
 			want: []string{
 				"- aws_iam_policy.unattached sid= iam:PassRole missing=" + bothTags + " trust=none testdata/attachments/main.tf:3",
 				"- aws_iam_role_policy.unknown_role sid= iam:PassRole missing=" + bothTags + " trust=none testdata/attachments/main.tf:8",
+				"- arn:aws:iam::aws:policy/AdministratorAccess sid= eks:CreatePodIdentityAssociation,iam:PassRole missing=" + bothTags + " trust=none testdata/attachments/main.tf:11",
 			},
 			warnings: []string{
-				"aws_iam_role_policy_attachment.managed: policy_arn (arn:aws:iam::aws:policy/AdministratorAccess) does not name a policy",
+				"aws_iam_role_policy_attachment.managed: role is not statically resolvable",
 				"aws_iam_role_policy.unknown_role: role is not statically resolvable",
 			},
 		},
@@ -574,10 +575,10 @@ func TestLoad_AuditsARolePartUnderEveryRoleOfThatName(t *testing.T) {
 		{"part, pinned, open", []string{part, pinned, open}, 1, 1},
 		{"part, open, pinned", []string{part, open, pinned}, 1, 1},
 		{"two pinned roles", []string{pinned, part, pinned}, 0, 1},
-		{"a Deny for the only role", []string{open, part, denying}, 0, 0},
+		{"a Deny from another file", []string{open, part, denying}, 1, 0},
 		{"a Deny that may be for the other role", []string{open, part, denying, pinned}, 1, 2},
 		{"no trust policy", []string{part}, 1, 0},
-		{"a Deny, no trust policy", []string{part, denying}, 0, 0},
+		{"a Deny from another file, no trust policy", []string{denying, part}, 1, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

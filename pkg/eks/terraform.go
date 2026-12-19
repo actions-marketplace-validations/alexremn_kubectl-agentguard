@@ -64,8 +64,13 @@ func (s *scope) loadTerraform(files []string) error {
 		{dataPolicyDocument, t.addDocument},
 		{"aws_iam_role", t.addRole},
 		{"aws_iam_policy", t.addPolicy},
+		{"aws_iam_role", t.addManagedPolicies},
 		{"aws_iam_role_policy", t.addRolePolicy},
+		{"aws_iam_user_policy", t.addOtherPolicy},
+		{"aws_iam_group_policy", t.addOtherPolicy},
 		{"aws_iam_role_policy_attachment", t.addAttachment},
+		{"aws_iam_policy_attachment", t.addAttachment},
+		{"aws_iam_role_policy_attachments_exclusive", t.addAttachment},
 		{"aws_eks_pod_identity_association", t.addAssociation},
 	} {
 		for _, b := range blocks {
@@ -77,6 +82,9 @@ func (s *scope) loadTerraform(files []string) error {
 	for _, b := range blocks {
 		if document, ok := t.documents[b.address]; ok {
 			t.warnAll(b, document.warnings(t.trusted[b.address]))
+		}
+		if slices.Contains(unsupportedKinds, b.kind) {
+			t.warn(b, unsupported, b.kind)
 		}
 	}
 	t.addUnattached(blocks)
@@ -251,30 +259,32 @@ func (b terraformBlock) expression(attribute string) hclsyntax.Expression {
 	return nil
 }
 
+// elements returns the expressions in a list attribute. A list that Terraform computes has one nil element.
+func (b terraformBlock) elements(attribute string) []hclsyntax.Expression {
+	expr := b.expression(attribute)
+	if expr == nil || evaluate(expr) == nil {
+		return nil
+	}
+	if list, ok := unwrap(expr).(*hclsyntax.TupleConsExpr); ok {
+		return list.Exprs
+	}
+	return []hclsyntax.Expression{nil}
+}
+
 // text returns the value of an attribute when it is a statically known string, else "".
-func (b terraformBlock) text(attribute string) string {
-	if text := b.partialText(attribute); isKnown(text) {
+func (b terraformBlock) text(attribute string) string { return staticText(b.expression(attribute)) }
+
+func staticText(expr hclsyntax.Expression) string {
+	if text := partialText(expr); isKnown(text) {
 		return text
 	}
 	return ""
 }
 
-// partialText returns the value of a string attribute, with Unknown for its unknown parts; "" when it is absent.
-func (b terraformBlock) partialText(attribute string) string {
-	expr := b.expression(attribute)
-	if expr == nil {
-		return ""
-	}
+// partialText returns the value of a string expression, with Unknown for its unknown parts.
+func partialText(expr hclsyntax.Expression) string {
 	text, _ := evaluate(expr).(string)
 	return text
-}
-
-// reference returns the address of the resource an attribute refers to, or "".
-func (b terraformBlock) reference(attribute, resourceType string) string {
-	if expr := b.expression(attribute); expr != nil {
-		return resourceReference(expr, resourceType)
-	}
-	return ""
 }
 
 func (t *terraform) addRole(b terraformBlock) {
@@ -287,6 +297,9 @@ func (t *terraform) addRole(b terraformBlock) {
 	t.warnAll(b, b.redefinitions(auditedTogether+notPinned))
 	for _, d := range b.definitions {
 		for _, inline := range d.body.Blocks {
+			if inline.Type == "dynamic" && slices.Equal(inline.Labels, []string{"inline_policy"}) {
+				t.warn(b, "dynamic \"inline_policy\" is not statically resolvable; not audited")
+			}
 			if inline.Type != "inline_policy" {
 				continue
 			}
@@ -306,56 +319,85 @@ func (t *terraform) addPolicy(b terraformBlock) {
 
 func (t *terraform) addRolePolicy(b terraformBlock) {
 	t.warnAll(b, b.redefinitions(auditedTogether))
-	document := t.policyOf(b, b.definitions, "policy")
-	if document == nil {
-		return
+	if document := t.policyOf(b, b.definitions, "policy"); document != nil {
+		t.attach(b, document, b.expression("role"))
 	}
-	roles := t.rolesOf(b)
-	for _, role := range roles {
-		role.Policies = append(role.Policies, document)
-	}
-	if len(roles) == 0 {
+}
+
+// addOtherPolicy keeps the policy of a user or group, which no role has.
+func (t *terraform) addOtherPolicy(b terraformBlock) {
+	t.warnAll(b, b.redefinitions(auditedTogether))
+	if document := t.policyOf(b, b.definitions, "policy"); document != nil {
 		t.inv.Unattached = append(t.inv.Unattached, document)
+	}
+}
+
+// addManagedPolicies links the managed policies that the role names itself.
+func (t *terraform) addManagedPolicies(b terraformBlock) {
+	for _, arn := range b.elements("managed_policy_arns") {
+		if document := t.policyNamed(b, "managed_policy_arns", arn); document != nil {
+			t.link(t.roles[b.address], document)
+		}
 	}
 }
 
 func (t *terraform) addAttachment(b terraformBlock) {
 	t.warnAll(b, b.redefinitions(lastValueUsed))
-	address := b.reference("policy_arn", "aws_iam_policy")
-	document, ok := t.policies[address]
-	if !ok {
-		arn := ""
-		if text := b.text("policy_arn"); text != "" {
-			arn = " (" + text + ")"
+	attribute := "policy_arn"
+	roles, arns := []hclsyntax.Expression{b.expression("role")}, []hclsyntax.Expression{b.expression(attribute)}
+	switch b.kind {
+	case "aws_iam_policy_attachment": // without roles it is for users and groups
+		roles = b.elements("roles")
+	case "aws_iam_role_policy_attachments_exclusive":
+		attribute = "policy_arns"
+		roles, arns = []hclsyntax.Expression{b.expression("role_name")}, b.elements(attribute)
+	}
+	if len(roles) == 0 {
+		return
+	}
+	for _, arn := range arns {
+		document := t.policyNamed(b, attribute, arn)
+		if document == nil {
+			continue
 		}
-		t.warn(b, "policy_arn%s does not name a policy of this directory; not audited", arn)
-		return
-	}
-	if document == nil { // addPolicy has warned about it
-		return
-	}
-	roles := t.rolesOf(b)
-	if len(roles) == 0 && !slices.Contains(t.inv.Unattached, document) {
-		t.inv.Unattached = append(t.inv.Unattached, document) // even when another attachment links it to a role
-	}
-	t.used[address] = true
-	for _, role := range roles {
-		if !slices.Contains(role.Policies, document) {
-			role.Policies = append(role.Policies, document)
+		for _, role := range roles {
+			t.attach(b, document, role)
 		}
 	}
 }
 
-// rolesOf returns the roles that the role attribute names, by reference or by name.
-func (t *terraform) rolesOf(b terraformBlock) []*Role {
-	if role := t.roles[b.reference("role", "aws_iam_role")]; role != nil {
-		return []*Role{role}
+// policyNamed returns the managed policy that an expression refers to, or nil with a warning.
+func (t *terraform) policyNamed(b terraformBlock, attribute string, expr hclsyntax.Expression) *Document {
+	address := resourceReference(expr, "aws_iam_policy")
+	if document, ok := t.policies[address]; ok {
+		t.used[address] = true
+		return document // addPolicy has warned about a nil one
 	}
-	roles := rolesNamed(t.scope.roles, b.text("role"))
+	if document := managedPolicy(partialText(expr), b.source); document != nil {
+		return document
+	}
+	arn := ""
+	if text := staticText(expr); text != "" {
+		arn = " (" + text + ")"
+	}
+	t.warn(b, "%s%s does not name a policy of this directory; not audited", attribute, arn)
+	return nil
+}
+
+// attach links the policy to the roles that expr names, by reference or by name; without one it is unattached,
+// even when another attachment links it to a role.
+func (t *terraform) attach(b terraformBlock, document *Document, expr hclsyntax.Expression) {
+	roles := rolesNamed(t.scope.roles, staticText(expr))
+	if role := t.roles[resourceReference(expr, "aws_iam_role")]; role != nil {
+		roles = []*Role{role}
+	}
 	if len(roles) == 0 {
 		t.warn(b, "role is not statically resolvable to a role of this directory; its policy is audited as unattached")
+		t.link(nil, document)
 	}
-	return roles
+	for _, role := range roles {
+		t.link(role, document)
+	}
 }
 
 func (t *terraform) addAssociation(b terraformBlock) {
@@ -367,10 +409,10 @@ func (t *terraform) addAssociation(b terraformBlock) {
 			ServiceAccount: b.text("service_account"),
 			Source:         b.source,
 		},
-		roleName: roleNameOf(b.partialText("role_arn")),
+		roleName: roleNameOf(partialText(b.expression("role_arn"))),
 		label:    fmt.Sprintf("%s:%d: %s", b.source.File, b.source.Line, b.address),
 	}
-	if role := t.roles[b.reference("role_arn", "aws_iam_role")]; role != nil {
+	if role := t.roles[resourceReference(b.expression("role_arn"), "aws_iam_role")]; role != nil {
 		association.Role = role
 	}
 	t.associations = append(t.associations, association)
