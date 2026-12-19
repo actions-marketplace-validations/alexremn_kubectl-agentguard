@@ -25,19 +25,19 @@ func Suggest(snap *kube.Snapshot, subject Subject) (*Suggestion, error) {
 	if !r.has(subject) {
 		return nil, fmt.Errorf("%w: %s", ErrSubjectNotFound, subject)
 	}
-	direct := r.directGrants(subject)
+	direct, inherited := r.directGrants(subject), r.inheritedGrants(subject)
 	candidate, notes := candidateOf(direct)
-	n, err := newNarrowing(r, subject)
+	n, err := newNarrowing(r, subject, inherited)
 	if err != nil {
 		return nil, err
 	}
-	kept, err := n.run(candidate)
+	kept, remaining, err := n.run(candidate)
 	if err != nil {
 		return nil, err
 	}
 	s := &Suggestion{
 		Subject: subject, Removed: n.sortedRemovals(),
-		Notes:    slices.Concat(bindingNotes(snap, subject, direct), notes, remainingPathNotes(kept), inheritanceNotes(r.inheritedGrants(subject))),
+		Notes:    slices.Concat(bindingNotes(snap, subject, direct), notes, remainingPathNotes(kept), inheritanceNotes(inherited, remaining)),
 		Warnings: r.collectWarnings(snap, nil),
 	}
 	s.Roles, s.ClusterRoles = rolesOf(subject, kept)
@@ -56,7 +56,12 @@ func candidateOf(grants []grant) (candidate []grant, notes []string) {
 			notes = append(notes, fmt.Sprintf("Left out: %s on nonResourceURLs %s in namespace %s. A RoleBinding grants no nonResourceURLs, so the rule has no effect.",
 				strings.Join(rule.Verbs, ", "), strings.Join(urls, ", "), grants[i].namespace))
 		} else if len(urls) > 0 {
-			candidate = append(candidate, grant{rule: rbacv1.PolicyRule{Verbs: rule.Verbs, NonResourceURLs: urls}})
+			verbs := rule.Verbs
+			if slices.Contains(verbs, rbacv1.VerbAll) {
+				verbs = []string{"get"}
+				notes = append(notes, fmt.Sprintf("Narrowed: * on nonResourceURLs %s became get.", strings.Join(urls, ", ")))
+			}
+			candidate = append(candidate, grant{rule: rbacv1.PolicyRule{Verbs: verbs, NonResourceURLs: urls}})
 		}
 		if len(rule.APIGroups) > 0 && len(rule.Resources) > 0 {
 			rule.NonResourceURLs = nil
@@ -116,7 +121,7 @@ func remainingPathNotes(kept []grant) []string {
 			it := &items[j]
 			access := strings.Join(it.Verbs, ", ") + " on " + strings.Join(it.Resources, ", ")
 			if len(it.ResourceNames) > 0 {
-				access += " named " + strings.Join(it.ResourceNames, ", ")
+				access += " named " + nameList(it.ResourceNames)
 			}
 			through = append(through, access)
 		}
@@ -136,7 +141,8 @@ func hitsOf(kind, scope string, grants []grant) []hit {
 	return nil
 }
 
-func inheritanceNotes(inherited []grant) []string {
+// inheritanceNotes says what the proposal does not change; remaining are the rules that the subject breaks even with it.
+func inheritanceNotes(inherited []grant, remaining []string) []string {
 	if len(inherited) == 0 {
 		return nil
 	}
@@ -144,8 +150,12 @@ func inheritanceNotes(inherited []grant) []string {
 	for i := range inherited {
 		groups = append(groups, inherited[i].via)
 	}
-	return []string{"The subject also inherits permissions from " + strings.Join(sortedUnique(groups), ", ") +
-		". Replacing its bindings does not change them: see the suggestions for the groups."}
+	note := "The subject also inherits permissions from " + strings.Join(sortedUnique(groups), ", ") +
+		". Replacing its bindings does not change them: see the suggestions for the groups."
+	if len(remaining) > 0 {
+		note += " With them, the audit still reports " + strings.Join(remaining, ", ") + " for the subject."
+	}
+	return []string{note}
 }
 
 // rolesOf packs grants into one Role per namespace and one ClusterRole.

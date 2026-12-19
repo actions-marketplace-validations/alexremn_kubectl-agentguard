@@ -66,7 +66,7 @@ func describeAccess(e *Evidence) string {
 		fmt.Fprintf(&s, " (API group %s)", strings.Join(e.APIGroups, ", "))
 	}
 	if len(e.ResourceNames) > 0 {
-		s.WriteString(" named " + strings.Join(e.ResourceNames, ", "))
+		s.WriteString(" named " + nameList(e.ResourceNames))
 	}
 	if e.Scope == clusterScope {
 		s.WriteString(" cluster-wide")
@@ -78,6 +78,15 @@ func describeAccess(e *Evidence) string {
 		s.WriteString(", inherited from " + e.Via)
 	}
 	return s.String()
+}
+
+// nameList makes the empty name visible.
+func nameList(names []string) string {
+	shown := slices.Clone(names)
+	for i := range shown {
+		shown[i] = cmp.Or(shown[i], `""`)
+	}
+	return strings.Join(shown, ", ")
 }
 
 // message is the line of a finding: what the subject can do, then the first evidence entry and how many more there are.

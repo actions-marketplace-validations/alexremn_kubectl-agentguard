@@ -3,6 +3,7 @@ package audit
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,13 +27,14 @@ type roleDefinition struct {
 
 // roleIndex finds the rules behind a roleRef.
 type roleIndex struct {
+	offline  bool
 	roles    map[kube.ObjectRef]*roleDefinition
 	resolved map[kube.ObjectRef][]rbacv1.PolicyRule // cache of resolve
 	warnings []string
 }
 
 func newRoleIndex(snap *kube.Snapshot) (*roleIndex, error) {
-	index := &roleIndex{roles: map[kube.ObjectRef]*roleDefinition{}, resolved: map[kube.ObjectRef][]rbacv1.PolicyRule{}}
+	index := &roleIndex{offline: snap.Offline, roles: map[kube.ObjectRef]*roleDefinition{}, resolved: map[kube.ObjectRef][]rbacv1.PolicyRule{}}
 	for i := range snap.Roles {
 		role := &snap.Roles[i]
 		index.add(kube.ObjectRef{Kind: kindRole, Namespace: role.Namespace, Name: role.Name}, role.Rules, nil, nil)
@@ -123,15 +125,29 @@ func (x *roleIndex) resolve(ref kube.ObjectRef) ([]rbacv1.PolicyRule, bool) {
 		if len(def.aggregates) == 0 {
 			return
 		}
+		found := false
 		for other, candidate := range x.roles {
 			if other.Kind == kindClusterRole && candidate.matchesAny(def.aggregates) {
+				found = found || other != ref
 				collect(other)
 			}
+		}
+		if x.offline && !found { // a cluster has filled in the rules
+			x.warnings = append(x.warnings, fmt.Sprintf("%s aggregates the ClusterRoles that match %s, and none was found: its grants are unknown",
+				strings.Replace(ref.String(), "/", " ", 1), joinSelectors(def.aggregates)))
 		}
 	}
 	collect(ref)
 	x.resolved[ref] = normalizeRules(rules)
 	return x.resolved[ref], true
+}
+
+func joinSelectors(selectors []labels.Selector) string {
+	out := make([]string, 0, len(selectors))
+	for _, s := range selectors {
+		out = append(out, s.String())
+	}
+	return strings.Join(sortedUnique(out), " or ")
 }
 
 func (d *roleDefinition) matchesAny(selectors []labels.Selector) bool {

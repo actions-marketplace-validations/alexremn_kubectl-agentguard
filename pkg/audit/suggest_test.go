@@ -253,7 +253,7 @@ func TestSuggest_ReplacesClusterAdminWithTheWholeReadOnlyRole(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := slices.IndexFunc(builtins, func(r rbacv1.ClusterRole) bool { return r.Name == "system:aggregate-to-view" })
-	want := permissionSet(append([]rbacv1.PolicyRule{urlRule("*", "*")}, builtins[view].Rules...))
+	want := permissionSet(append([]rbacv1.PolicyRule{urlRule("*", "get")}, builtins[view].Rules...))
 	if got := permissionSet(s.ClusterRoles[0].Rules); !slices.Equal(got, want) {
 		t.Errorf("permissions = %v\nwant %v", got, want)
 	}
@@ -473,6 +473,7 @@ func TestSuggest_NotesNameTheBindingsToReplace(t *testing.T) {
 		"Replaced by this proposal: ClusterRoleBinding/cluster-admin (to ClusterRole/cluster-admin). It also names other subjects: take this subject out of it instead of deleting it.",
 		"Replaced by this proposal: ClusterRoleBinding/readers (to ClusterRole/reader). It also names other subjects: take this subject out of it instead of deleting it.",
 		"Replaced by this proposal: RoleBinding/agents/binding-0 (to Role/agents/role-0). Delete it.",
+		"Narrowed: * on nonResourceURLs * became get.",
 	})
 }
 
@@ -486,7 +487,7 @@ func TestSuggest_LeavesInheritedPermissionsToTheirGroups(t *testing.T) {
 	assertLines(t, suggested(s), []string{"agents: get on pods.core"})
 	assertLines(t, removals(s), nil)
 	const want = "The subject also inherits permissions from Group/system:authenticated, Group/system:serviceaccounts:agents. " +
-		"Replacing its bindings does not change them: see the suggestions for the groups."
+		"Replacing its bindings does not change them: see the suggestions for the groups. With them, the audit still reports AG005 for the subject."
 	if !slices.Contains(s.Notes, want) {
 		t.Errorf("notes = %q, want one to be %q", s.Notes, want)
 	}

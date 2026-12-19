@@ -16,7 +16,7 @@ type probe struct {
 	group         string
 	resource      string // "resource" or "resource/subresource"
 	verbs         []string
-	unnamed       bool // asks about arbitrary objects: a rule limited to resourceNames does not match
+	unnamed       bool // asks about arbitrary objects: a rule limited to real resourceNames does not match
 	clusterScoped bool // the resource has no namespace, so a RoleBinding cannot grant it
 }
 
@@ -60,18 +60,24 @@ func (p probe) match(g *grant) (hit, bool) {
 	return h, len(h.apiGroups) > 0 && len(h.resources) > 0 && len(h.verbs) > 0
 }
 
-// verbsUnder returns the probe's verbs that a rule limited to resourceNames can allow. The API server compares the
-// name in the request, and a create or deletecollection request has none, except create on a subresource.
+// verbsUnder returns the probe's verbs that a rule limited to resourceNames can allow. The API server compares the name
+// in the request. A create or deletecollection request has none, except create on a subresource, and a list or watch
+// request has one only if it asks for it. The entry "" allows the requests without a name, on every object.
 func (p probe) verbsUnder(resourceNames []string) []string {
 	if len(resourceNames) == 0 {
 		return p.verbs
 	}
-	if p.unnamed {
-		return nil
-	}
-	isSubresource := strings.Contains(p.resource, "/")
+	isSubresource, allowsNoName := strings.Contains(p.resource, "/"), slices.Contains(resourceNames, "")
+	allowsName := !p.unnamed && slices.ContainsFunc(resourceNames, func(name string) bool { return name != "" })
 	return slices.DeleteFunc(slices.Clone(p.verbs), func(verb string) bool {
-		return verb == "deletecollection" || verb == "create" && !isSubresource
+		switch {
+		case verb == "deletecollection", verb == "create" && !isSubresource:
+			return !allowsNoName
+		case verb == "list", verb == "watch":
+			return !allowsNoName && !allowsName
+		default:
+			return !allowsName
+		}
 	})
 }
 

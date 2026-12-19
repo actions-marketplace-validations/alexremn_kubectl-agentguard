@@ -101,7 +101,7 @@ func describeImpersonation(_ string, grants []grant, hits []hit) string {
 // describeTarget is the probed resource, with the names the grant is limited to.
 func describeTarget(grants []grant, h *hit) string {
 	if names := grants[h.grant].rule.ResourceNames; len(names) > 0 {
-		return h.probe.resource + " named " + strings.Join(names, ", ")
+		return h.probe.resource + " named " + nameList(names)
 	}
 	return h.probe.resource
 }
@@ -114,39 +114,55 @@ func describeBypass(_ string, grants []grant, hits []hit) string {
 	return "can grant itself more RBAC permissions (" + strings.Join(sortedUnique(how), ", ") + ")"
 }
 
+func reachesAccounts(kind string) bool {
+	for _, e := range escalations {
+		if e.kind == kind {
+			return e.reachesAccounts
+		}
+	}
+	return false
+}
+
 // addTargets fills in the privileged ServiceAccounts that subject reaches through each path.
 func (r *resolver) addTargets(subject Subject, paths []EscalationPath) {
-	reaches := map[string]bool{}
-	for _, e := range escalations {
-		reaches[e.kind] = e.reachesAccounts
-	}
 	for i := range paths {
-		if reaches[paths[i].Kind] {
-			paths[i].Targets = r.privilegedAccounts(subject, paths[i].Scope)
-		}
-	}
-}
-
-func (r *resolver) privilegedAccounts(except Subject, scope string) []Target {
-	var targets []Target
-	for _, s := range r.subjects {
-		if s.Kind != KindServiceAccount || s == except || scope != clusterScope && s.Namespace != scope {
+		if !reachesAccounts(paths[i].Kind) {
 			continue
 		}
-		if severity := r.rbacSeverity(s); severity.AtLeast(SeverityHigh) {
-			targets = append(targets, Target{Subject: s, BlastRadius: severity})
+		for _, s := range r.byScope[paths[i].Scope] {
+			if severity := r.severityOf(s); s != subject && severity.AtLeast(SeverityHigh) {
+				paths[i].Targets = append(paths[i].Targets, Target{Subject: s, BlastRadius: severity})
+			}
 		}
 	}
-	return targets
 }
 
-// rbacSeverity is the highest severity of subject's AG001 to AG006 findings, inherited ones included.
-func (r *resolver) rbacSeverity(subject Subject) Severity {
+// highestIn is the highest severity among the privileged ServiceAccounts of a scope, or LOW without any. It may be that
+// of the subject that reaches them, whose blast radius counts its own findings anyway.
+func (r *resolver) highestIn(scope string) Severity {
+	highest, known := r.highest[scope]
+	if !known {
+		highest = SeverityLow
+		for _, s := range r.byScope[scope] {
+			if severity := r.severityOf(s); severity.AtLeast(SeverityHigh) {
+				highest = maxSeverity(highest, severity)
+			}
+		}
+		r.highest[scope] = highest
+	}
+	return highest
+}
+
+// severityOf is the highest severity of subject's AG001 to AG007 findings, inherited ones included.
+func (r *resolver) severityOf(subject Subject) Severity {
 	severity, known := r.severities[subject]
 	if !known {
 		findings := evaluateRBAC(subject, r.grants(subject))
 		for i := range findings {
 			severity = maxSeverity(severity, findings[i].Severity)
+		}
+		if violations := r.iam[subject]; len(violations) > 0 {
+			severity = maxSeverity(severity, iamFinding(subject, violations).Severity)
 		}
 		r.severities[subject] = severity
 	}

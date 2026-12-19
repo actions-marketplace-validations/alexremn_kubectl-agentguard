@@ -38,7 +38,10 @@ type resolver struct {
 	accounts   map[Subject][]*corev1.ServiceAccount
 	workloads  map[Subject][]*kube.Workload
 	sources    map[kube.ObjectRef]kube.Source
-	severities map[Subject]Severity // cache of rbacSeverity
+	iam        map[Subject][]eks.Violation // what AG007 reports on whom
+	severities map[Subject]Severity        // cache of severityOf
+	highest    map[string]Severity         // cache of highestIn
+	byScope    map[string][]Subject        // the ServiceAccounts of a namespace, and all of them under clusterScope
 	warnings   []string
 }
 
@@ -60,7 +63,7 @@ func newResolver(snap *kube.Snapshot, iam *eks.Inventory) (*resolver, error) {
 	r := &resolver{
 		offline:  snap.Offline,
 		bindings: map[Subject][]*binding{}, accounts: map[Subject][]*corev1.ServiceAccount{}, workloads: map[Subject][]*kube.Workload{},
-		sources: snap.Sources, severities: map[Subject]Severity{}, warnings: roles.warnings,
+		sources: snap.Sources, severities: map[Subject]Severity{}, highest: map[string]Severity{}, byScope: map[string][]Subject{},
 	}
 	universe := map[Subject]bool{}
 	for i := range snap.ServiceAccounts {
@@ -80,6 +83,9 @@ func newResolver(snap *kube.Snapshot, iam *eks.Inventory) (*resolver, error) {
 		w := &snap.Workloads[i]
 		subject := Subject{Kind: KindServiceAccount, Namespace: w.Ref.Namespace, Name: w.ServiceAccount}
 		r.workloads[subject] = append(r.workloads[subject], w)
+		if _, isValid := newServiceAccount(subject.Namespace, subject.Name); isValid { // also without a manifest of its own
+			universe[subject] = true
+		}
 	}
 	for i := range snap.RoleBindings {
 		b := &snap.RoleBindings[i]
@@ -93,6 +99,14 @@ func newResolver(snap *kube.Snapshot, iam *eks.Inventory) (*resolver, error) {
 		universe[subject] = true
 	}
 	r.subjects = slices.SortedFunc(maps.Keys(universe), compareSubjects)
+	for _, s := range r.subjects {
+		if s.Kind == KindServiceAccount {
+			r.byScope[s.Namespace] = append(r.byScope[s.Namespace], s)
+			r.byScope[clusterScope] = append(r.byScope[clusterScope], s)
+		}
+	}
+	r.warnings = append(r.warnings, roles.warnings...)
+	r.iam = r.iamViolations(iam)
 	return r, nil
 }
 
@@ -202,14 +216,19 @@ func (r *resolver) grantsNaming(subject Subject, via string) []grant {
 	return slices.CompactFunc(out, func(a, b grant) bool { return compareGrants(a, b) == 0 })
 }
 
-// builtinGroups lists the groups that the API server puts subject in. Other memberships are not visible in RBAC objects.
+// builtinGroups lists the groups that the API server puts subject in, or the members of subject when it is a group. Other
+// memberships are not visible in RBAC objects.
 func builtinGroups(subject Subject) []string {
 	switch {
 	case subject.Kind == KindServiceAccount:
 		return []string{groupServiceAccounts, groupServiceAccounts + ":" + subject.Namespace, groupAuthenticated}
 	case subject.Kind == KindUser && subject.Name == userAnonymous:
 		return []string{groupUnauthenticated}
-	case subject.Kind == KindUser:
+	case subject.Kind == KindGroup && strings.HasPrefix(subject.Name, groupServiceAccounts+":"):
+		return []string{groupServiceAccounts, groupAuthenticated}
+	case subject.Kind == KindGroup && (subject.Name == groupAuthenticated || subject.Name == groupUnauthenticated):
+		return nil
+	case subject.Kind == KindUser, subject.Kind == KindGroup:
 		return []string{groupAuthenticated}
 	default:
 		return nil

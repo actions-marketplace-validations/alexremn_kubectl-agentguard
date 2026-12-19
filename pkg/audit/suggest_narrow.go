@@ -20,17 +20,18 @@ const maxPasses = 5
 // is and has no opinion of its own.
 type narrowing struct {
 	subject     Subject
+	inherited   []grant  // not narrowed, but a rule can fire on them together with the subject's own grants
 	secretNames []string // the Secrets that the subject's workloads read, all in its own namespace
 	readOnly    []rbacv1.PolicyRule
 	removed     []Removal
 }
 
-func newNarrowing(r *resolver, subject Subject) (*narrowing, error) {
+func newNarrowing(r *resolver, subject Subject, inherited []grant) (*narrowing, error) {
 	builtins, err := builtinClusterRoles()
 	if err != nil {
 		return nil, err
 	}
-	n := &narrowing{subject: subject}
+	n := &narrowing{subject: subject, inherited: inherited}
 	for i := range builtins {
 		if builtins[i].Name == readOnlyRole {
 			n.readOnly = builtins[i].Rules
@@ -43,12 +44,17 @@ func newNarrowing(r *resolver, subject Subject) (*narrowing, error) {
 	return n, nil
 }
 
-// run narrows candidate until no rule fires on it.
-func (n *narrowing) run(candidate []grant) ([]grant, error) {
+// run narrows candidate until no rule fires on it, also not together with the inherited grants. remaining are the rules
+// that still fire on the inherited grants themselves.
+func (n *narrowing) run(candidate []grant) (kept []grant, remaining []string, err error) {
 	for range maxPasses {
-		findings := evaluateRBAC(n.subject, candidate)
+		all := evaluateRBAC(n.subject, slices.Concat(candidate, n.inherited))
+		findings := slices.DeleteFunc(slices.Clone(all), func(f rbacFinding) bool { return !f.restsOnFirst(len(candidate)) })
 		if len(findings) == 0 {
-			return candidate, nil
+			for i := range all {
+				remaining = append(remaining, all[i].RuleID)
+			}
+			return candidate, sortedUnique(remaining), nil
 		}
 		// Wildcards first: what they stand for is only known once they are gone.
 		if i := slices.IndexFunc(findings, func(f rbacFinding) bool { return f.RuleID == "AG003" }); i >= 0 {
@@ -57,7 +63,17 @@ func (n *narrowing) run(candidate []grant) ([]grant, error) {
 			candidate = n.removeFlagged(candidate, findings)
 		}
 	}
-	return nil, errors.New("internal error: the suggested roles still have findings")
+	return nil, nil, errors.New("internal error: the suggested roles still have findings")
+}
+
+// restsOnFirst reports whether one of the first n grants is flagged, and not only named as context.
+func (f *rbacFinding) restsOnFirst(n int) bool {
+	for i, from := range f.grants {
+		if from < n && !f.Evidence[i].Context {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *narrowing) replaceWildcards(candidate []grant, wildcards *rbacFinding) []grant {
@@ -68,6 +84,9 @@ func (n *narrowing) replaceWildcards(candidate []grant, wildcards *rbacFinding) 
 		}
 	}
 	for i, flagged := range wildcards.grants {
+		if flagged >= len(candidate) { // inherited
+			continue
+		}
 		rules, replacement := n.withoutWildcards(candidate[flagged].rule)
 		for _, rule := range rules {
 			out = append(out, grant{namespace: candidate[flagged].namespace, rule: rule})
@@ -119,7 +138,7 @@ func (n *narrowing) removeFlagged(candidate []grant, findings []rbacFinding) []g
 		f := &findings[i]
 		for j := range f.Evidence {
 			e, from := &f.Evidence[j], f.grants[j]
-			if e.Context {
+			if e.Context || from >= len(candidate) {
 				continue
 			}
 			rest[from] = subtract(rest[from], e)

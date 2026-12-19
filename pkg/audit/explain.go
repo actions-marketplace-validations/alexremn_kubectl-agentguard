@@ -18,7 +18,8 @@ func Explain(snap *kube.Snapshot, iam *eks.Inventory, subject Subject) (*Explana
 	if !r.has(subject) {
 		return nil, fmt.Errorf("%w: %s", ErrSubjectNotFound, subject)
 	}
-	a := r.assess(subject, r.iamViolations(iam)[subject])
+	a := r.assess(subject)
+	r.addTargets(subject, a.paths)
 	e := &Explanation{
 		Subject: subject, BlastRadius: a.blastRadius, Permissions: []Permission{}, EscalationPaths: a.paths,
 		Findings: r.findings(&a, nil), Workloads: []kube.ObjectRef{},

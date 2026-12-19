@@ -26,8 +26,7 @@ func Audit(snap *kube.Snapshot, iam *eks.Inventory, opts Options) (*Report, erro
 	if err != nil {
 		return nil, err
 	}
-	iamBySubject := r.iamViolations(iam)
-	selected, warnings, err := r.selectSubjects(opts, func(s Subject) bool { return len(iamBySubject[s]) > 0 })
+	selected, warnings, err := r.selectSubjects(opts, func(s Subject) bool { return len(r.iam[s]) > 0 })
 	if err != nil {
 		return nil, err
 	}
@@ -37,10 +36,10 @@ func Audit(snap *kube.Snapshot, iam *eks.Inventory, opts Options) (*Report, erro
 	var groups []Subject // the ones that report what others inherit; a subject asked for by name shows that itself
 	if !byName {
 		groups = slices.DeleteFunc(slices.Clone(selected), func(s Subject) bool { return s.Kind != KindGroup })
-		audited = slices.Concat(selected, unlinkedIAM(iamBySubject))
+		audited = slices.Concat(selected, unlinkedIAM(r.iam))
 	}
 	for _, s := range audited {
-		a := r.assess(s, iamBySubject[s])
+		a := r.assess(s)
 		findings := r.findings(&a, groups)
 		report.Findings = append(report.Findings, findings...)
 		report.Subjects = append(report.Subjects, SubjectResult{Subject: s, BlastRadius: a.blastRadius, Findings: len(findings)})
@@ -74,24 +73,23 @@ type assessment struct {
 	blastRadius Severity
 }
 
-func (r *resolver) assess(subject Subject, violations []eks.Violation) assessment {
+func (r *resolver) assess(subject Subject) assessment {
 	grants := r.grants(subject)
 	a := assessment{subject: subject, paths: escalationPaths(grants)}
-	r.addTargets(subject, a.paths)
 	rbac := evaluateRBAC(subject, grants)
 	for i := range rbac {
 		a.rbac = append(a.rbac, rbac[i].Finding)
 	}
-	if len(violations) > 0 {
+	if violations := r.iam[subject]; len(violations) > 0 {
 		a.iam = []Finding{iamFinding(subject, violations)}
 	}
-	a.blastRadius = blastRadius(slices.Concat(a.rbac, a.iam), a.paths)
+	a.blastRadius = r.blastRadius(slices.Concat(a.rbac, a.iam), a.paths)
 	return a
 }
 
 // blastRadius is the highest severity among the findings and among the ServiceAccounts that the escalation paths reach
 // in one step. An escalation path by itself is MEDIUM. AG008 never decides it: it needs a finding of a higher severity.
-func blastRadius(findings []Finding, paths []EscalationPath) Severity {
+func (r *resolver) blastRadius(findings []Finding, paths []EscalationPath) Severity {
 	severity := SeverityLow
 	if len(paths) > 0 {
 		severity = SeverityMedium
@@ -100,8 +98,8 @@ func blastRadius(findings []Finding, paths []EscalationPath) Severity {
 		severity = maxSeverity(severity, findings[i].Severity)
 	}
 	for i := range paths {
-		for _, target := range paths[i].Targets {
-			severity = maxSeverity(severity, target.BlastRadius)
+		if reachesAccounts(paths[i].Kind) {
+			severity = maxSeverity(severity, r.highestIn(paths[i].Scope))
 		}
 	}
 	return severity

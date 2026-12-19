@@ -116,6 +116,26 @@ func TestResolver_UsersInheritFromSystemAuthenticatedAndAnonymousFromUnauthentic
 	})
 }
 
+// Whoever is in one of these groups is in the others too.
+func TestResolver_GroupsInheritFromTheGroupsThatContainThem(t *testing.T) {
+	snap := snapshot(
+		clusterGrant(group("system:authenticated"), getPods),
+		clusterGrant(group("system:serviceaccounts"), getPods),
+		clusterGrant(group("system:serviceaccounts:agents"), getPods),
+		clusterGrant(group("developers"), getPods),
+		clusterGrant(group("system:unauthenticated"), getPods),
+	)
+	const authenticated = "* ClusterRoleBinding/binding-0 ClusterRole/role-0 via Group/system:authenticated: pods get"
+	assertLines(t, held(t, snap, group("system:serviceaccounts:agents")), []string{
+		authenticated,
+		"* ClusterRoleBinding/binding-1 ClusterRole/role-1 via Group/system:serviceaccounts: pods get",
+		"* ClusterRoleBinding/binding-2 ClusterRole/role-2: pods get",
+	})
+	assertLines(t, held(t, snap, group("system:serviceaccounts")), []string{authenticated, "* ClusterRoleBinding/binding-1 ClusterRole/role-1: pods get"})
+	assertLines(t, held(t, snap, group("developers")), []string{authenticated, "* ClusterRoleBinding/binding-3 ClusterRole/role-3: pods get"})
+	assertLines(t, held(t, snap, group("system:unauthenticated")), []string{"* ClusterRoleBinding/binding-4 ClusterRole/role-4: pods get"})
+}
+
 func TestResolver_WarnsAboutEveryRoleRefItCannotResolve(t *testing.T) {
 	snap := snapshot(
 		bindingIn("agents", "x", rbacv1.RoleRef{Kind: "ClusterRole", Name: "y"}, agent),

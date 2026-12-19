@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -22,7 +23,7 @@ func newWorkload(obj metav1.Object) Workload {
 	return Workload{
 		Ref:            ObjectRef{Kind: kind, Namespace: obj.GetNamespace(), Name: obj.GetName()},
 		ServiceAccount: cmp.Or(template.Spec.ServiceAccountName, template.Spec.DeprecatedServiceAccount, "default"),
-		Automount:      template.Spec.AutomountServiceAccountToken,
+		Automount:      mountsToken(&template.Spec),
 		Labels:         labels,
 		SecretNames:    secretNames(&template.Spec),
 	}
@@ -47,6 +48,29 @@ func podTemplate(obj metav1.Object) (string, corev1.PodTemplateSpec) {
 		return "CronJob", o.Spec.JobTemplate.Spec.Template
 	}
 	panic(fmt.Sprintf("kube: %T is not a workload", obj)) // unreachable: both loaders only build the kinds above
+}
+
+// defaultAudience is the audience of the API server unless it is configured otherwise.
+const defaultAudience = "https://kubernetes.default.svc"
+
+// mountsToken is the pod's own choice about its ServiceAccount token, nil when it makes none. A projected volume with a
+// token for the API server counts as yes. The one that the API server adds by itself to live pods that make no choice
+// says nothing new.
+func mountsToken(spec *corev1.PodSpec) *bool {
+	for i := range spec.Volumes {
+		volume := &spec.Volumes[i]
+		isInjected := spec.AutomountServiceAccountToken == nil && strings.HasPrefix(volume.Name, "kube-api-access-")
+		if volume.Projected == nil || isInjected {
+			continue
+		}
+		for _, projection := range volume.Projected.Sources {
+			if token := projection.ServiceAccountToken; token != nil && (token.Audience == "" || token.Audience == defaultAudience) {
+				mounted := true
+				return &mounted
+			}
+		}
+	}
+	return spec.AutomountServiceAccountToken
 }
 
 // secretNames returns the Secrets a pod reads through its volumes and the environment of its containers.
