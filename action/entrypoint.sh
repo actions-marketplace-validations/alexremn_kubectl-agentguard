@@ -2,7 +2,8 @@
 # The script of the composite action in action.yml: installs the released
 # kubectl-agentguard (or takes the binary it is given), writes the audit as
 # SARIF to a file and prints it as a table to the log. Exits with the exit
-# code of the audit: 0 clean, 2 findings at or above fail-on, 1 error.
+# code of the audit: 0 clean, 2 findings at or above fail-on, 1 error (or, with
+# strict, warnings).
 #
 # Environment: the AGENTGUARD_* variables and GH_TOKEN from action.yml, and
 # the runner's RUNNER_OS, RUNNER_ARCH, RUNNER_TEMP, GITHUB_WORKSPACE and
@@ -31,25 +32,32 @@ fail() {
   exit 1
 }
 
+boolean() {
+  [[ "$2" == true || "$2" == false ]] || fail "input $1 must be true or false, not '$2'"
+}
+
 # parse_inputs checks the inputs and fills args, the arguments of both runs.
 parse_inputs() {
-  local path paths=0
+  local path paths=0 dir workspace
+  physical "$GITHUB_WORKSPACE" || fail "the workspace '$GITHUB_WORKSPACE' is not a directory"
+  workspace="$dir"
   args=(audit)
   while IFS= read -r path; do
     [[ "$path" =~ [^[:space:]] ]] || continue
     [[ "$path" != - ]] || fail "input paths must name files or directories: '-' (standard input) is not supported"
+    check_read_path paths "$path"
     args+=(-f "$path")
     paths=$((paths + 1))
   done <<<"$AGENTGUARD_PATHS"
   ((paths > 0)) || fail "input paths is empty: name at least one manifest file or directory"
 
-  [[ -z "$AGENTGUARD_IAM_DIR" ]] || args+=(--iam-dir "$AGENTGUARD_IAM_DIR")
+  if [[ -n "$AGENTGUARD_IAM_DIR" ]]; then
+    check_read_path iam-dir "$AGENTGUARD_IAM_DIR"
+    args+=(--iam-dir "$AGENTGUARD_IAM_DIR")
+  fi
   [[ -z "$AGENTGUARD_NAMESPACE" ]] || args+=(-n "$AGENTGUARD_NAMESPACE")
 
-  case "$AGENTGUARD_ALL_SUBJECTS" in
-    true | false) ;;
-    *) fail "input all-subjects must be true or false, not '$AGENTGUARD_ALL_SUBJECTS'" ;;
-  esac
+  boolean all-subjects "$AGENTGUARD_ALL_SUBJECTS"
   # The tool accepts only one of the two, and all-subjects is on by default.
   if [[ -n "$AGENTGUARD_AGENT_LABEL" ]]; then
     args+=(--agent-label "$AGENTGUARD_AGENT_LABEL")
@@ -61,6 +69,8 @@ parse_inputs() {
     low | medium | high | critical) args+=(--fail-on "$AGENTGUARD_FAIL_ON") ;;
     *) fail "input fail-on must be low, medium, high or critical, not '$AGENTGUARD_FAIL_ON'" ;;
   esac
+  boolean strict "$AGENTGUARD_STRICT"
+  [[ "$AGENTGUARD_STRICT" == false ]] || args+=(--strict)
 
   # A line break would add an output of its own to $GITHUB_OUTPUT.
   [[ -n "$AGENTGUARD_SARIF_FILE" && "$AGENTGUARD_SARIF_FILE" != *[$'\n\r']* ]] ||
@@ -77,34 +87,56 @@ physical() {
   [[ "$dir" != //* ]] || dir="${dir#/}"
 }
 
-# resolve_sarif_file sets sarif_path, where the result is written: the input
-# with the links in its directory resolved.
+# stay_in_workspace <input> <given> <path> <resolved> fails when <path>, the
+# absolute form of what was <given>, goes through the workspace to a place
+# outside of it; <resolved> is the physical directory it ends in.
 #
-# The rule: when any directory on the way to the file, resolved, is the
-# workspace or lies below it, the directory of the file must be in the
-# workspace too. The links a pull request commits are all in the workspace, so
-# a path has to enter it to go through one, however the path is spelled. A path
-# that never enters it is the choice of the workflow's author.
-resolve_sarif_file() {
-  local given="$AGENTGUARD_SARIF_FILE" path ancestor workspace parent dir
-  path="$given"
-  [[ "$path" == /* ]] || path="$PWD/$path"
-  physical "$GITHUB_WORKSPACE" || fail "the workspace '$GITHUB_WORKSPACE' is not a directory"
-  workspace="$dir"
-  physical "${path%/*}/" || fail "input sarif-file: the directory of '$given' does not exist"
-  parent="$dir"
-
-  ancestor="${path%/*}"
+# The rule: when any directory on the way, resolved, is the workspace or lies
+# below it, the end must be in the workspace too. The links a pull request
+# commits are all in the workspace, so a path has to enter it to go through
+# one, however the path is spelled. A path that never enters it is the choice
+# of the workflow's author.
+stay_in_workspace() {
+  local input="$1" given="$2" ancestor="${3%/*}" resolved="$4" dir
   while [[ -n "$ancestor" ]]; do
-    physical "$ancestor" || fail "input sarif-file: could not resolve '$ancestor', a directory of '$given'"
+    physical "$ancestor" || fail "input $input: could not resolve '$ancestor', a directory of '$given'"
     if [[ "$dir/" == "$workspace"/* ]]; then
-      [[ "$parent/" == "$workspace"/* ]] || fail "input sarif-file '$given' leaves the workspace"
-      break
+      [[ "$resolved/" == "$workspace"/* ]] || fail "input $input '$given' leaves the workspace"
+      return 0
     fi
     ancestor="${ancestor%/*}"
   done
+}
 
-  sarif_path="$parent/${path##*/}"
+# check_read_path <input> <given> applies the rule to a file or directory the
+# tool will read. A path with nothing at its end is left for the tool to report.
+check_read_path() {
+  local input="$1" given="$2" path end target dir
+  path="$given"
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  [[ -e "$path" ]] || return 0
+  # A file can be a link itself. The chain ends, because the file exists.
+  end="$path"
+  while [[ ! -d "$end" && -L "$end" ]]; do
+    target="$(readlink -n "$end" && echo .)" || fail "input $input: could not resolve '$given'"
+    target="${target%.}"
+    [[ "$target" == /* ]] || target="${end%/*}/$target"
+    end="$target"
+  done
+  [[ -d "$end" ]] || end="${end%/*}/"
+  physical "$end" || fail "input $input: could not resolve '$given'"
+  stay_in_workspace "$input" "$given" "$path" "$dir"
+}
+
+# resolve_sarif_file sets sarif_path, where the result is written: the input
+# with the links in its directory resolved, which must follow the same rule.
+resolve_sarif_file() {
+  local given="$AGENTGUARD_SARIF_FILE" path dir
+  path="$given"
+  [[ "$path" == /* ]] || path="$PWD/$path"
+  physical "${path%/*}/" || fail "input sarif-file: the directory of '$given' does not exist"
+  stay_in_workspace sarif-file "$given" "$path" "$dir"
+  sarif_path="$dir/${path##*/}"
   [[ ! -d "$sarif_path" ]] || fail "input sarif-file '$given' is a directory"
 }
 
@@ -227,7 +259,8 @@ sarif=0 table=0
 "$bin" "${args[@]}" -o sarif >"$work/result.sarif" 2>"$work/stderr" || sarif=$?
 if [[ "$sarif" != 0 && "$sarif" != 2 ]]; then
   without_commands cat "$work/stderr"
-  audit_failed "the audit failed (exit code $sarif); its message is above"
+  # Not "the audit failed": with --strict this can be a complete report with warnings.
+  audit_failed "kubectl-agentguard exited with code $sarif; its message is above"
 fi
 # This run repeats the warnings of the first one, so those are not shown twice.
 without_commands "$bin" "${args[@]}" -o table || table=$?

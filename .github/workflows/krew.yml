@@ -10,8 +10,11 @@ jobs:
     # submitted while the repository is private.
     if: ${{ github.event.repository.private == false }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # Reads .krew.yaml, fills version + per-archive sha256 from the published
       # release, and opens a PR to kubernetes-sigs/krew-index. No fork or extra
       # token required.

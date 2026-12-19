@@ -7,10 +7,10 @@ author: alexremn
 # (action_yml_test.go enforces this).
 inputs:
   paths:
-    description: Manifest files or directories to audit, one per line. A directory is read recursively (*.yaml, *.yml, *.json). Render Helm charts first.
+    description: Manifest files or directories to audit, one per line. A directory is read recursively (*.yaml, *.yml, *.json). A link in the workspace may not lead out of it. Render Helm charts first.
     required: true
   iam-dir:
-    description: Directory of Terraform or JSON IAM policies to audit together with the manifests.
+    description: Directory of Terraform or JSON IAM policies to audit together with the manifests. A link in the workspace may not lead out of it.
     required: false
     default: ''
   namespace:
@@ -29,6 +29,10 @@ inputs:
     description: Label selector of the ServiceAccounts to audit, matched on their own labels and on those of their workloads, such as app.kubernetes.io/component=agent. When set, it wins and all-subjects is ignored.
     required: false
     default: ''
+  strict:
+    description: "'true' fails the job, with exit code 1, when the audit has warnings, meaning that some input could not be fully audited; otherwise warnings are only printed and never fail the job."
+    required: false
+    default: 'false'
   sarif-file:
     description: Where to write the SARIF result, relative to the workspace. The directory must exist and may not be a link out of the workspace. An existing file is replaced.
     required: false
@@ -48,10 +52,10 @@ inputs:
 
 outputs:
   exit-code:
-    description: Exit code of the audit (0 clean, 2 findings at or above fail-on, 1 the audit failed). Empty when no audit ran.
+    description: Exit code of the audit (0 clean, 2 findings at or above fail-on, 1 an error, or warnings with strict). Empty when no audit ran.
     value: ${{ steps.audit.outputs.exit-code }}
   sarif-file:
-    description: Path of the SARIF result. Empty when the audit failed.
+    description: Path of the SARIF result. Empty when the exit code is 1.
     value: ${{ steps.audit.outputs.sarif-file }}
 
 runs:
@@ -67,6 +71,7 @@ runs:
         AGENTGUARD_FAIL_ON: ${{ inputs.fail-on }}
         AGENTGUARD_ALL_SUBJECTS: ${{ inputs.all-subjects }}
         AGENTGUARD_AGENT_LABEL: ${{ inputs.agent-label }}
+        AGENTGUARD_STRICT: ${{ inputs.strict }}
         AGENTGUARD_SARIF_FILE: ${{ inputs.sarif-file }}
         AGENTGUARD_VERSION: ${{ inputs.version }}
         AGENTGUARD_BINARY: ${{ inputs.binary }}

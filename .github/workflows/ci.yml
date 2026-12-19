@@ -14,8 +14,11 @@ concurrency:
 jobs:
   build-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with: { go-version: '1.26', check-latest: true }
       - run: go build ./...
@@ -26,20 +29,26 @@ jobs:
   # (client-go, apimachinery, controller-runtime) that unit tests cannot see.
   integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         k8s: ['1.34.1', '1.37.0'] # documented floor, newest envtest release
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with: { go-version: '1.26', check-latest: true }
       - run: make test-integration NATIVE=1
         env: { ENVTEST_K8S: '${{ matrix.k8s }}' }
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with: { go-version: '1.26' }
       - uses: golangci/golangci-lint-action@v9
@@ -47,24 +56,31 @@ jobs:
   # shellcheck and actionlint, in the containers the Makefile pins: the runner has no actionlint.
   lint-ci:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - run: make lint-ci
   # The Action of this checkout, with a binary built from it: the vulnerable
   # example must fail the gate and the fixed one must pass it.
   action:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with: { go-version: '1.26', check-latest: true }
       - run: make build NATIVE=1
-      - name: The fixed example passes
+      - name: The fixed example passes, without a warning
         id: fixed
         uses: ./action
         with:
           binary: bin/kubectl-agentguard
           paths: examples/fixed-agent.yaml
+          strict: 'true'
           sarif-file: fixed.sarif
       # continue-on-error only lets the job reach the next step, which fails
       # it unless this step failed with the exit code of findings.

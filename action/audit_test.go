@@ -45,6 +45,16 @@ func TestAction_PassesInputsToTheAudit(t *testing.T) {
 			map[string]string{"agent-label": "tier in (agent, bot)", "all-subjects": "true"},
 			[]string{"-f", "rbac.yaml", "--agent-label", "tier in (agent, bot)", "--fail-on", "low"},
 		},
+		{
+			"strict true",
+			map[string]string{"strict": "true"},
+			[]string{"-f", "rbac.yaml", "--all-subjects", "--fail-on", "low", "--strict"},
+		},
+		{
+			"strict false",
+			map[string]string{"strict": "false"},
+			[]string{"-f", "rbac.yaml", "--all-subjects", "--fail-on", "low"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,7 +151,10 @@ func TestAction_FailsWithoutASecondRunWhenTheAuditCannotComplete(t *testing.T) {
 			if got := len(s.toolCalls(t)); got != 1 {
 				t.Errorf("the tool ran %d times, want 1", got)
 			}
-			if !strings.Contains(r.commands(), "::error::the audit failed (exit code "+code+")") {
+			if !strings.Contains(r.stdout, "tool stderr of the sarif run") {
+				t.Errorf("the tool's own message is missing from the log:\n%s", r.stdout)
+			}
+			if !strings.Contains(r.commands(), "::error::kubectl-agentguard exited with code "+code+"; its message is above") {
 				t.Errorf("no error annotation in the log:\n%s", r.stdout)
 			}
 			if r.outputs != "exit-code=1\n" {
@@ -204,6 +217,7 @@ func TestAction_RejectsInvalidInputs(t *testing.T) {
 		{"empty severity", "fail-on", "", "input fail-on must be"},
 		{"a severity that injects a command", "fail-on", "low\n::warning::injected", "not 'low%0A::warning::injected'"},
 		{"all-subjects that is no boolean", "all-subjects", "yes", "input all-subjects must be true or false, not 'yes'"},
+		{"strict that is no boolean", "strict", "", "input strict must be true or false, not ''"},
 		{"no path", "paths", "\n  \n", "input paths is empty"},
 		{"standard input as a path", "paths", "a.yaml\n-", "standard input"},
 		{"empty SARIF path", "sarif-file", "", "input sarif-file must be"},
