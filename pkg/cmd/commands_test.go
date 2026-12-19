@@ -381,7 +381,7 @@ func TestSuggest_PrintsAManifestThatTheToolReadsBackWithoutWarnings(t *testing.T
 	if len(snap.Warnings) != 0 || len(snap.Roles) != 1 || len(snap.ClusterRoles) != 0 {
 		t.Fatalf("got %d Roles, %d ClusterRoles, warnings %q", len(snap.Roles), len(snap.ClusterRoles), snap.Warnings)
 	}
-	if role := snap.Roles[0]; role.Name != "ai-agent-least-privilege" || len(role.Rules) != 1 || !slices.Equal(role.Rules[0].Resources, []string{"configmaps"}) {
+	if role := snap.Roles[0]; role.Name != "ai-agent-7affdb57-least-privilege" || len(role.Rules) != 1 || !slices.Equal(role.Rules[0].Resources, []string{"configmaps"}) {
 		t.Errorf("role = %+v", role)
 	}
 }

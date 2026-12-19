@@ -111,7 +111,7 @@ func TestExamples_FixedOneHasTheRulesThatSuggestProposes(t *testing.T) {
 		return snap.Roles
 	}
 	proposed := load("-", mustRun(t, "", "suggest", "agents/ai-agent", "-f", vulnerable).stdout)
-	if got := load(fixed, ""); len(got) != 1 || len(proposed) != 1 || got[0].Name != proposed[0].Name || !reflect.DeepEqual(got[0].Rules, proposed[0].Rules) {
+	if got := load(fixed, ""); len(got) != 1 || len(proposed) != 1 || !reflect.DeepEqual(got[0].Rules, proposed[0].Rules) {
 		t.Errorf("the fixed example has %+v\nsuggest proposes %+v", got, proposed)
 	}
 }

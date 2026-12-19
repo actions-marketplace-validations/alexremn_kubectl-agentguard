@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/alexremn/kubectl-agentguard/pkg/kube"
 )
@@ -394,18 +395,19 @@ func TestSuggest_KeepsNonResourceURLsOnlyWhereTheyHaveAnEffect(t *testing.T) {
 	}
 }
 
+// The names are spelled out, so they cannot change between two runs or two versions unnoticed.
 func TestSuggest_NamesAndLabelsTheRoles(t *testing.T) {
 	long := strings.Repeat("a", 60)
 	for _, tt := range []struct {
 		subject                   Subject
 		wantRole, wantClusterRole string
 	}{
-		{agent, "ai-agent-least-privilege", "agents-ai-agent-least-privilege"},
-		{account("agents", "v1.bot"), "v1-bot-least-privilege", "agents-v1-bot-least-privilege"},
-		{user("Jane@Acme.io"), "jane-acme-io-least-privilege", "jane-acme-io-least-privilege"},
-		{group("system:authenticated"), "system-authenticated-least-privilege", "system-authenticated-least-privilege"},
-		{user("*"), "least-privilege", "least-privilege"},
-		{account("agents", long), long[:47] + "-least-privilege", "agents-" + long[:40] + "-least-privilege"},
+		{agent, "ai-agent-7affdb57-least-privilege", "agents-ai-agent-7affdb57-least-privilege"},
+		{account("agents", "v1.bot"), "v1-bot-e3ea4a71-least-privilege", "agents-v1-bot-e3ea4a71-least-privilege"},
+		{user("Jane@Acme.io"), "jane-acme-io-e502c7ec-least-privilege", "jane-acme-io-e502c7ec-least-privilege"},
+		{group("system:authenticated"), "system-authenticated-b20a2cfa-least-privilege", "system-authenticated-b20a2cfa-least-privilege"},
+		{user("*"), "e724658d-least-privilege", "e724658d-least-privilege"},
+		{account("agents", long), long[:38] + "-b67d9167-least-privilege", "agents-" + long[:31] + "-b67d9167-least-privilege"},
 	} {
 		t.Run(tt.subject.String(), func(t *testing.T) {
 			s := mustSuggest(t, snapshot(grantIn("shop", tt.subject, rule("", "pods", "get")), clusterGrant(tt.subject, rule("", "nodes", "get"))), tt.subject)
@@ -419,6 +421,40 @@ func TestSuggest_NamesAndLabelsTheRoles(t *testing.T) {
 			for _, labels := range []map[string]string{role.Labels, clusterRole.Labels} {
 				if labels["app.kubernetes.io/managed-by"] != "kubectl-agentguard" {
 					t.Errorf("labels = %v", labels)
+				}
+			}
+		})
+	}
+}
+
+// Applying the proposal for one subject must not replace the role of another.
+func TestSuggest_NoTwoSubjectsShareARoleName(t *testing.T) {
+	long := strings.Repeat("a", 60)
+	for _, tt := range []struct {
+		name string
+		a, b Subject
+	}{
+		{"the same name in two namespaces", account("team-a", "bot"), account("team-b", "bot")},
+		{"namespace and name that join to the same text", account("a-b", "c"), account("a", "b-c")},
+		{"a User and a ServiceAccount", user("bot"), account("agents", "bot")},
+		{"a User and a Group", user("bot"), group("bot")},
+		{"names that are equal after the cut", account("agents", long+"1"), account("agents", long+"2")},
+		{"names of invalid characters only", user("*"), user("@@")},
+		{"names that differ in replaced characters", user("jane@acme"), user("jane.acme")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			names := func(subject Subject) (role, clusterRole string) {
+				s := mustSuggest(t, snapshot(grantIn("shared", subject, getPods), clusterGrant(subject, getPods)), subject)
+				return s.Roles[0].Name, s.ClusterRoles[0].Name
+			}
+			roleA, clusterRoleA := names(tt.a)
+			roleB, clusterRoleB := names(tt.b)
+			if roleA == roleB || clusterRoleA == clusterRoleB {
+				t.Errorf("%s and %s share Role %s or ClusterRole %s", tt.a, tt.b, roleA, clusterRoleA)
+			}
+			for _, name := range []string{roleA, clusterRoleA, roleB, clusterRoleB} {
+				if problems := validation.IsDNS1123Label(name); len(problems) > 0 {
+					t.Errorf("%q: %v", name, problems)
 				}
 			}
 		})

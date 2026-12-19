@@ -2,6 +2,8 @@ package audit
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"slices"
@@ -157,30 +159,34 @@ func rolesOf(subject Subject, grants []grant) ([]rbacv1.Role, []rbacv1.ClusterRo
 	for _, namespace := range slices.Sorted(maps.Keys(rules)) {
 		compacted := compactRules(rules[namespace])
 		if namespace == "" {
-			name := roleName(strings.TrimPrefix(subject.Namespace+"-"+subject.Name, "-"))
+			name := roleName(subject.Namespace+"-"+subject.Name, subject)
 			clusterRoles = append(clusterRoles, rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: managed}, Rules: compacted})
 			continue
 		}
-		meta := metav1.ObjectMeta{Namespace: namespace, Name: roleName(subject.Name), Labels: managed}
+		meta := metav1.ObjectMeta{Namespace: namespace, Name: roleName(subject.Name, subject), Labels: managed}
 		roles = append(roles, rbacv1.Role{ObjectMeta: meta, Rules: compacted})
 	}
 	return roles, clusterRoles
 }
 
-// roleName makes a DNS-1123 label of at most 63 characters that ends in "least-privilege".
-// ponytail: two names that differ only in replaced or cut characters give the same role name; a hash of the subject in
-// the name would keep them apart.
-func roleName(subject string) string {
-	const suffix = "-least-privilege"
+// roleName makes a DNS-1123 label of at most 63 characters from readable, for a role of subject. The hash keeps apart
+// the subjects that share the readable part: applying one proposal must not replace the role of another.
+func roleName(readable string, subject Subject) string {
+	const maxLength = 63
+	hash := sha256.Sum256([]byte(subject.Kind + "\x00" + subject.Namespace + "\x00" + subject.Name))
+	unique := hex.EncodeToString(hash[:4]) + "-least-privilege"
 	name := strings.Map(func(c rune) rune {
 		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
 			return c
 		}
 		return '-'
-	}, strings.ToLower(subject))
+	}, strings.ToLower(readable))
 	name = strings.Trim(name, "-")
-	name = name[:min(len(name), 63-len(suffix))]
-	return strings.TrimLeft(strings.TrimRight(name, "-")+suffix, "-")
+	name = strings.TrimRight(name[:min(len(name), maxLength-len("-")-len(unique))], "-")
+	if name == "" {
+		return unique
+	}
+	return name + "-" + unique
 }
 
 // compactRules sorts rules and merges the resources of those that are otherwise equal.

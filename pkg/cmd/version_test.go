@@ -14,6 +14,7 @@ func TestVersionCmd_PrintsVersion(t *testing.T) {
 	buildinfo.Version = "1.2.3"
 
 	cmd := newVersionCmd()
+	cmd.SetArgs([]string{}) // without it cobra parses the flags of the test binary
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	if err := cmd.Execute(); err != nil {

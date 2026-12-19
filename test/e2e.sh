@@ -78,32 +78,41 @@ check "without -f it wants a cluster and exits 1" 1 cluster.txt audit
 check "a warning passes without --strict" 0 lax.txt audit -f "$vulnerable" --subject agents/ag007-irsa-agent
 check "a warning fails with --strict" 1 strict.txt audit -f "$vulnerable" --subject agents/ag007-irsa-agent --strict
 
-# bindings <name> <suggestion> prints a ServiceAccount and a binding to each suggested role.
+# role_name <Role|ClusterRole> <suggestion> prints the name of that role, or
+# nothing when the suggestion has none.
+role_name() {
+  awk -v kind="kind: $1" '$0 == kind { found = 1 } found && /^  name: / { print $2; exit }' "$2"
+}
+
+# bindings <name> <suggestion> prints a ServiceAccount and a binding to each
+# suggested role.
 bindings() {
-  local name="$1"
+  local name="$1" role cluster_role
+  role="$(role_name Role "$2")"
+  cluster_role="$(role_name ClusterRole "$2")"
   cat <<YAML
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: $name, namespace: agents}
 YAML
-  if grep -q '^kind: Role$' "$2"; then
+  if [[ -n "$role" ]]; then
     cat <<YAML
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata: {name: new, namespace: agents}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: $name-least-privilege}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: $role}
 subjects: [{kind: ServiceAccount, name: $name, namespace: agents}]
 YAML
   fi
-  if grep -q '^kind: ClusterRole$' "$2"; then
+  if [[ -n "$cluster_role" ]]; then
     cat <<YAML
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata: {name: new}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: agents-$name-least-privilege}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: $cluster_role}
 subjects: [{kind: ServiceAccount, name: $name, namespace: agents}]
 YAML
   fi

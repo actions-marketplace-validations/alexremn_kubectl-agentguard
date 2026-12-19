@@ -15,7 +15,7 @@
 # To use it: the roleRef of a binding is immutable, so an existing binding cannot be pointed at another role.
 # 1. Create the roles below.
 # 2. Create a new binding from each role to ServiceAccount/agents/ai-agent:
-#    - a RoleBinding in namespace agents to Role ai-agent-least-privilege
+#    - a RoleBinding in namespace agents to Role ai-agent-7affdb57-least-privilege
 # 3. Delete the old bindings of the subject. Until then it keeps every permission it has now.
 #
 apiVersion: rbac.authorization.k8s.io/v1
@@ -23,7 +23,7 @@ kind: Role
 metadata:
   labels:
     app.kubernetes.io/managed-by: kubectl-agentguard
-  name: ai-agent-least-privilege
+  name: ai-agent-7affdb57-least-privilege
   namespace: agents
 rules:
 - apiGroups:
