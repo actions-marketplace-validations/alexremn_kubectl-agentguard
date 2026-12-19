@@ -1,0 +1,18 @@
+{
+  "Policies": [
+    {
+      "PolicyName": "fixed",
+      "PolicyVersionList": [
+        {"VersionId": "v2", "IsDefaultVersion": true, "Document": {"Statement": [{"Sid": "FixedNow", "Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}]}},
+        {"VersionId": "v1", "IsDefaultVersion": false, "Document": {"Statement": [{"Sid": "FixedOld", "Effect": "Allow", "Action": "iam:PassRole", "Resource": "*"}]}}
+      ]
+    },
+    {
+      "PolicyName": "broken",
+      "PolicyVersionList": [
+        {"VersionId": "v2", "IsDefaultVersion": true, "Document": {"Statement": [{"Sid": "BrokenNow", "Effect": "Allow", "Action": "iam:PassRole", "Resource": "*"}]}},
+        {"VersionId": "v1", "IsDefaultVersion": false, "Document": {"Statement": [{"Sid": "BrokenOld", "Effect": "Allow", "Action": "s3:GetObject", "Resource": "*"}]}}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,44 @@
+{
+  "format_version": "1.2",
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_eks_pod_identity_association.agent", "type": "aws_eks_pod_identity_association",
+          "values": {"cluster_name": "prod", "namespace": "agents", "service_account": "ai-agent", "role_arn": "arn:aws:iam::123456789012:role/agent"}
+        },
+        {
+          "address": "aws_iam_policy.computed", "type": "aws_iam_policy",
+          "values": {"name": "computed"}
+        }
+      ],
+      "child_modules": [
+        {
+          "resources": [
+            {
+              "address": "module.agent.aws_iam_role.this", "type": "aws_iam_role",
+              "values": {
+                "name": "agent",
+                "assume_role_policy": "{\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"pods.eks.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+              }
+            },
+            {
+              "address": "module.agent.aws_iam_role_policy.this", "type": "aws_iam_role_policy",
+              "values": {"role": "agent", "policy": "{\"Statement\":[{\"Sid\":\"Planned\",\"Effect\":\"Allow\",\"Action\":\"iam:PassRole\",\"Resource\":\"*\"}]}"}
+            },
+            {
+              "address": "module.agent.data.aws_iam_policy_document.this", "mode": "data", "type": "aws_iam_policy_document",
+              "values": {"json": "{\"Statement\":[{\"Sid\":\"Duplicate\",\"Effect\":\"Allow\",\"Action\":\"iam:PassRole\",\"Resource\":\"*\"}]}"}
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "module.agent.aws_iam_role_policy.this", "type": "aws_iam_role_policy",
+      "change": {"before": {"policy": "{\"Statement\":[{\"Sid\":\"Before\",\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}]}"}}
+    }
+  ]
+}

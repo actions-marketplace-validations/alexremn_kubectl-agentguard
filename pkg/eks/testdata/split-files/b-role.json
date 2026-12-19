@@ -1,0 +1,11 @@
+{
+  "Role": {
+    "RoleName": "agent",
+    "AssumeRolePolicyDocument": {
+      "Statement": [{
+        "Effect": "Allow", "Action": "sts:AssumeRole", "Principal": {"Service": "pods.eks.amazonaws.com"},
+        "Condition": {"StringEquals": {"aws:RequestTag/kubernetes-namespace": "agents", "aws:RequestTag/eks-cluster-arn": ["arn:aws:eks:eu-west-1:123456789012:cluster/prod"]}}
+      }]
+    }
+  }
+}
