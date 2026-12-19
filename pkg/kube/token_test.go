@@ -41,7 +41,11 @@ func TestNewWorkload_TheVolumeOfTheAPIServerIsNoChoiceOfThePod(t *testing.T) {
 	pod := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "kube-api-access-x2x4z", VolumeSource: corev1.VolumeSource{
 		Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Path: "token"}}}},
 	}}}}}
-	if got := newWorkload(pod).Automount; got != nil {
-		t.Errorf("Automount = %v, want nil", *got)
+	w := newWorkload(pod)
+	if w.Automount != nil {
+		t.Errorf("Automount = %v, want nil", *w.Automount)
+	}
+	if !w.ProjectsToken {
+		t.Error("ProjectsToken = false: the volume has a token, whoever added it")
 	}
 }

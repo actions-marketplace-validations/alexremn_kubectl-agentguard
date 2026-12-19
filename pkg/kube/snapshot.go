@@ -31,7 +31,8 @@ func (r ObjectRef) String() string {
 type Workload struct {
 	Ref            ObjectRef         // Kind is Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job or CronJob
 	ServiceAccount string            // spec.serviceAccountName, else deprecated spec.serviceAccount, else "default"
-	Automount      *bool             // pod spec automountServiceAccountToken; nil when unset
+	Automount      *bool             // pod spec automountServiceAccountToken, true when the pod adds a token volume itself; nil when unset
+	ProjectsToken  bool              // a projected volume has a token for the API server, whoever added it
 	Labels         map[string]string // object labels overlaid with pod-template labels
 
 	// SecretNames is sorted and unique: volumes[].secret.secretName, volumes[].projected.sources[].secret.name,

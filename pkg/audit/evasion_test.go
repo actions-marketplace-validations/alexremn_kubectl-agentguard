@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -152,5 +153,21 @@ func TestAudit_ManyPrivilegedServiceAccountsDoNotStallIt(t *testing.T) {
 	mustAudit(t, snapshot(offline, clusterBinding("all", "cluster-admin", subjects...)), Options{AllSubjects: true})
 	if took := time.Since(start); took > time.Minute {
 		t.Errorf("took %s", took)
+	}
+}
+
+// The name of the volume proves nothing: when the ServiceAccount turns automounting off, the API server adds none.
+func TestAG008_CountsAProjectedTokenWhateverTheServiceAccountSays(t *testing.T) {
+	off := func(sa *corev1.ServiceAccount) { v := false; sa.AutomountServiceAccountToken = &v }
+	mounts := func(projects bool) []string {
+		snap := snapshot(serviceAccount(agent, off), clusterGrant(agent, rule("", "secrets", "get")), workload("Pod", "p", agent, nil, nil))
+		snap.Workloads[0].ProjectsToken = projects
+		return ruleIDs(mustAudit(t, snap, Options{AllSubjects: true}).Findings, agent)
+	}
+	if got := mounts(true); !slices.Equal(got, []string{"AG005", "AG008"}) {
+		t.Errorf("with a projected token: %v, want AG005, AG008", got)
+	}
+	if got := mounts(false); !slices.Equal(got, []string{"AG005"}) {
+		t.Errorf("without one: %v, want AG005", got)
 	}
 }

@@ -42,7 +42,7 @@ func (r *resolver) mountingWorkloads(subject Subject) []kube.ObjectRef {
 	byDefault := r.automountsByDefault(subject)
 	var refs []kube.ObjectRef
 	for _, w := range r.workloads[subject] {
-		if w.Automount == nil && byDefault || w.Automount != nil && *w.Automount {
+		if w.ProjectsToken || w.Automount == nil && byDefault || w.Automount != nil && *w.Automount {
 			refs = append(refs, w.Ref)
 		}
 	}

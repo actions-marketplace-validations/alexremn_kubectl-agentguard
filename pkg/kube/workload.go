@@ -24,6 +24,7 @@ func newWorkload(obj metav1.Object) Workload {
 		Ref:            ObjectRef{Kind: kind, Namespace: obj.GetNamespace(), Name: obj.GetName()},
 		ServiceAccount: cmp.Or(template.Spec.ServiceAccountName, template.Spec.DeprecatedServiceAccount, "default"),
 		Automount:      mountsToken(&template.Spec),
+		ProjectsToken:  slices.ContainsFunc(template.Spec.Volumes, func(v corev1.Volume) bool { return hasToken(&v) }),
 		Labels:         labels,
 		SecretNames:    secretNames(&template.Spec),
 	}
@@ -53,24 +54,28 @@ func podTemplate(obj metav1.Object) (string, corev1.PodTemplateSpec) {
 // defaultAudience is the audience of the API server unless it is configured otherwise.
 const defaultAudience = "https://kubernetes.default.svc"
 
-// mountsToken is the pod's own choice about its ServiceAccount token, nil when it makes none. A projected volume with a
-// token for the API server counts as yes. The one that the API server adds by itself to live pods that make no choice
-// says nothing new.
+// mountsToken is the pod's own choice about its ServiceAccount token, nil when it makes none. A token volume counts as
+// yes, unless it looks like the one that the API server adds by itself to live pods that make no choice: such a pod must
+// still compare equal to its Deployment.
 func mountsToken(spec *corev1.PodSpec) *bool {
+	isOwn := func(v *corev1.Volume) bool {
+		return spec.AutomountServiceAccountToken != nil || !strings.HasPrefix(v.Name, "kube-api-access-")
+	}
 	for i := range spec.Volumes {
-		volume := &spec.Volumes[i]
-		isInjected := spec.AutomountServiceAccountToken == nil && strings.HasPrefix(volume.Name, "kube-api-access-")
-		if volume.Projected == nil || isInjected {
-			continue
-		}
-		for _, projection := range volume.Projected.Sources {
-			if token := projection.ServiceAccountToken; token != nil && (token.Audience == "" || token.Audience == defaultAudience) {
-				mounted := true
-				return &mounted
-			}
+		if v := &spec.Volumes[i]; hasToken(v) && isOwn(v) {
+			mounted := true
+			return &mounted
 		}
 	}
 	return spec.AutomountServiceAccountToken
+}
+
+// hasToken reports whether the volume projects a ServiceAccount token that the API server accepts.
+func hasToken(v *corev1.Volume) bool {
+	return v.Projected != nil && slices.ContainsFunc(v.Projected.Sources, func(p corev1.VolumeProjection) bool {
+		token := p.ServiceAccountToken
+		return token != nil && (token.Audience == "" || token.Audience == defaultAudience)
+	})
 }
 
 // secretNames returns the Secrets a pod reads through its volumes and the environment of its containers.
