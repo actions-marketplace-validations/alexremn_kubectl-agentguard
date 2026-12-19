@@ -240,14 +240,16 @@ func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
 		{"audience only", []Statement{irsa("StringEquals", "oidc.eks.eu-west-1.amazonaws.com/id/X:aud", "sts.amazonaws.com")}, "irsa"},
 		{"negated subject", []Statement{irsa("StringNotEquals", sub, "system:serviceaccount:n:a")}, "irsa"},
 
-		{"other service", []Statement{{Effect: "Allow", Principals: map[string][]string{"Service": {"ec2.amazonaws.com"}}}}, ""},
+		{"other service", []Statement{trusts("Service", "lambda.amazonaws.com")}, ""},
+		{"a node role, which a pod can get from the instance metadata", []Statement{ec2}, "other"},
+		{"a node role in China", []Statement{trusts("Service", "ec2.amazonaws.com.cn")}, "other"},
 		{"an account", []Statement{account}, ""},
 		{"everybody", []Statement{trusts("*", "*")}, "other"},
 		{"every AWS identity", []Statement{trusts("AWS", "*")}, "other"},
 		{"no statements", []Statement{}, ""},
 		{"a service that Terraform names", []Statement{trusts("Service", Unknown)}, "other"},
 		{"the EKS service with an unknown DNS suffix", []Statement{trusts("Service", "pods.eks."+Unknown)}, "other"},
-		{"EC2 with an unknown DNS suffix", []Statement{trusts("Service", "ec2."+Unknown)}, ""},
+		{"EC2 with an unknown DNS suffix", []Statement{trusts("Service", "ec2."+Unknown)}, "other"},
 		{"an account that Terraform names", []Statement{trusts("AWS", Unknown)}, ""},
 		{"principals that are not statically known", []Statement{trusts(Unknown, Unknown)}, "other"},
 		{"every principal except some", []Statement{{Effect: "Allow", Principals: map[string][]string{}}}, "other"},
@@ -294,11 +296,11 @@ func TestCheck_AcceptsTrustPoliciesThatNameTheNamespace(t *testing.T) {
 }
 
 func TestCheck_ReportsARoleWithoutEKSStatementWhenItsTrustIsIncomplete(t *testing.T) {
-	ec2 := Statement{Effect: "Allow", Principals: map[string][]string{"Service": {"ec2.amazonaws.com"}}}
+	lambda := Statement{Effect: "Allow", Principals: map[string][]string{"Service": {"lambda.amazonaws.com"}}}
 	for _, incomplete := range []bool{false, true} {
 		role := &Role{
-			Name:     "node",
-			Trust:    &Document{Statements: []Statement{ec2}, Incomplete: incomplete},
+			Name:     "function",
+			Trust:    &Document{Statements: []Statement{lambda}, Incomplete: incomplete},
 			Policies: []*Document{{Name: "p", Statements: []Statement{allow(passRole)}}},
 		}
 

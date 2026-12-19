@@ -270,7 +270,10 @@ func mayTrustEKS(s *Statement) bool {
 		case "CanonicalUser":
 			continue
 		case "Service":
-			isPossible = func(id string) bool { return matchWildcard(strings.ReplaceAll(id, Unknown, "*"), podIdentityPrincipal) }
+			isPossible = func(id string) bool {
+				// EC2 is what trusts a node role, and a pod can get that role from the instance metadata service.
+				return strings.HasPrefix(id, "ec2.") || matchWildcard(strings.ReplaceAll(id, Unknown, "*"), podIdentityPrincipal)
+			}
 		case "Federated": // trustsOIDC knows an OIDC provider by the action
 			isPossible = func(id string) bool { return !isKnown(id) && countUnknown(s.Actions) > 0 }
 		default:

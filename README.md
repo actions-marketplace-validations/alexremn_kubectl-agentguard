@@ -265,7 +265,7 @@ Where a rule differs from its original specification, so that it can be changed 
 - AG001 is wider: it also covers `pods/ephemeralcontainers`, which is the same capability.
 - AG004 flags every `bind`, also one limited by `resourceNames`. The named role can be as powerful as `cluster-admin`; the evidence names it.
 - AG005 is wider: it also covers `get` on Secrets without `resourceNames`.
-- AG007 leaves out roles that are provably not EKS roles, and roles whose trust policy is pinned.
+- AG007 leaves out roles that a pod cannot get by their trust policy, and roles whose trust policy is pinned.
 - AG008 is wider: it also covers the `default` ServiceAccount.
 
 ### AG006: names that look like a database
@@ -278,7 +278,7 @@ Custom resources named `databases` or `database`, `clusters` in `postgresql.cnpg
 - On the trust policy of a Pod Identity role: the same tags as `aws:RequestTag/...`.
 - On the trust policy of an IRSA role: a `:sub` condition that names its namespaces. IRSA sessions have no session tags.
 
-Only `StringEquals`, `StringEqualsIgnoreCase` and `StringLike` count for tags, also with `ForAnyValue:`. For `:sub` it is `StringEquals` and `StringLike`. A role is left out when its trust policy was read completely and either every statement that lets EKS in is pinned like this, or none lets EKS in (a Lambda role, for example). Roles with a missing or partly read trust policy are reported, and so are policies that are attached to no role.
+Only `StringEquals`, `StringEqualsIgnoreCase` and `StringLike` count for tags, also with `ForAnyValue:`. For `:sub` it is `StringEquals` and `StringLike`. A role is left out when its trust policy was read completely and either every statement that lets EKS in is pinned like this, or none lets a pod in (a Lambda role, for example). A role that trusts EC2 is reported: it can be the role of a node, which pods can get from the instance metadata service unless access to it is blocked. Roles with a missing or partly read trust policy are reported, and so are policies that are attached to no role.
 
 The finding is reported on the ServiceAccounts linked to the role, by a Pod Identity association or the `eks.amazonaws.com/role-arn` annotation. Without such a link it is reported on `IAMRole/...` or `IAMPolicy/...`.
 
