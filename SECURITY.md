@@ -23,10 +23,16 @@ plan or fix timeline shortly after triage.
 
 Without `-f`, `audit`, `explain` and `suggest` send only `list` requests, and
 only to the API server named in your kubeconfig: Roles, ClusterRoles,
-RoleBindings, ClusterRoleBindings, ServiceAccounts and the pod-running workload
-kinds. They never read Secrets and never create, change or delete anything.
-There is no telemetry and no background service. A credential plugin configured
-in your kubeconfig runs as it does for `kubectl`.
+RoleBindings, ClusterRoleBindings, ServiceAccounts, Pods, Deployments,
+StatefulSets, DaemonSets, ReplicaSets, Jobs and CronJobs. They never read
+Secrets and never create, change or delete anything. There is no telemetry and
+no background service. A credential plugin configured in your kubeconfig runs
+as it does for `kubectl`.
+
+The ServiceAccount or user that runs a live audit needs `list` on these
+resources and nothing else; the README has the ClusterRole. If RBAC objects or
+ServiceAccounts cannot be listed, the audit fails. If a workload kind cannot be
+listed, the audit goes on with a warning and AG008 is incomplete.
 
 `suggest` prints a proposed role to standard output. It applies nothing; review
 the proposal before you do.
@@ -37,18 +43,50 @@ With `-f`, the tool reads only the files and directories given to `-f` and
 `--iam-dir`. It does not load a kubeconfig and makes no network calls.
 
 Those files are treated as hostile, because in a pull request anyone can write
-them. Their content is parsed, never executed; symbolic links inside a given
-directory are not followed; and a file named by a manifest or a Terraform file
-is not read. Control characters in names are replaced before they reach a
-terminal.
+them:
+
+- Their content is parsed, never executed. Terraform is not run, and a file
+  named by a manifest or a Terraform file is not read.
+- A symbolic link found inside a given directory is not followed. There is a
+  warning, for manifests only if the link could hide one.
+- A path given to `-f` or `--iam-dir` that is itself a symbolic link to a file
+  or directory is refused with an error. This applies to the last component of
+  the path only: a parent directory that is a link is followed. A link to a pipe
+  is read by `-f`, so that `-f <(command)` works.
+- `.git` is skipped, and under `--iam-dir` also `.terraform`. Every other
+  dot-directory is read.
+- A file larger than 20 MiB is an error.
+
+Control, bidirectional, zero-width and similar characters in names are replaced
+with `?` in the table, in the comments that `suggest` writes and in the tool's
+own messages on standard error, and escaped in JSON and SARIF. The YAML output (`-o yaml`,
+and the values in the YAML of `suggest`) escapes control characters, but can
+still carry bidirectional and zero-width characters from the input.
+
+What the tool cannot resolve is a warning, and a warning does not change the
+exit code unless `--strict` is set.
 
 ### GitHub Action
 
 The Action downloads a release with `gh` from this repository and verifies the
-archive against the `checksums.txt` of the same release. That detects a
-corrupted or swapped archive, not a compromised release. The token goes to `gh`
-only, not to the audit. While the tool prints, workflow commands are disabled,
-so text in a manifest cannot act as one.
+archive against the `checksums.txt` of the same release before it unpacks it.
+That detects a corrupted or swapped archive, not a compromised release: whoever
+can replace the archive there can replace `checksums.txt` too. With the `binary`
+input nothing is downloaded or verified. The token goes to `gh` only, not to the
+audit.
+
+`paths` and `iam-dir` may not contain `..`. They and `sarif-file` may not lead
+out of the workspace through a symbolic link, wherever in the path it is. A path
+outside of the workspace that never enters it is the choice of the workflow's
+author and is allowed. The checks cover links that are in the checkout; a link
+that an earlier step of the job creates outside of the workspace is not covered.
+
+While the tool prints, workflow commands are disabled, so text in a manifest
+cannot act as one.
+
+On `pull_request`, GitHub runs the workflow file of the pull request. The Action
+cannot protect a gate that the author of a pull request can edit; the README
+says how to.
 
 ### What we want to hear about
 

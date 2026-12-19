@@ -1,0 +1,470 @@
+# kubectl-agentguard
+
+Audit Kubernetes RBAC and EKS IAM for what a prompt-injected or buggy AI agent could do with the permissions it holds.
+
+`kubectl agentguard` reads ServiceAccounts, roles, bindings and workloads, from a cluster or from local manifests, and reports grants that let an identity read Secrets, run commands in pods, escalate its own privileges or delete stateful resources. It explains where a permission comes from and proposes a narrower role.
+
+What it is:
+
+- A static audit of declared permissions, with eight rules (AG001-AG008).
+- Read-only. Against a cluster it sends `list` requests and nothing else, and it never reads Secrets.
+- One binary that runs as a `kubectl` plugin, on its own, or as a GitHub Action.
+
+What it is not:
+
+- It does not watch a cluster, and it does not know which permissions a workload really uses.
+- It does not block or change anything. `suggest` prints a proposal; you decide whether to apply it.
+- It does not find every dangerous permission. Read [Limits](#limits) before you rely on a clean result.
+
+Status: nothing is released yet and the repository is private. The GitHub workflows, the release and the upload to GitHub code scanning have not yet run on GitHub.
+
+## Install
+
+None of the following works before the first public release:
+
+```sh
+# Homebrew
+brew install alexremn/tap/kubectl-agentguard
+
+# krew, once the plugin is also accepted into krew-index
+kubectl krew install agentguard
+
+# Go 1.26 or later; a binary built this way reports its version as "dev"
+go install github.com/alexremn/kubectl-agentguard/cmd/kubectl-agentguard@latest
+```
+
+Releases will also carry static binaries for Linux, macOS and Windows (amd64 and arm64) with a `checksums.txt`. Unpack one and put `kubectl-agentguard` on your `PATH`.
+
+What works today is a build from a checkout. It needs Docker and `make`, no Go:
+
+```sh
+make build
+export PATH="$PWD/bin:$PATH"
+kubectl agentguard version
+```
+
+`kubectl` finds any `kubectl-agentguard` on the `PATH` as a plugin, so `kubectl agentguard ...` and `kubectl-agentguard ...` are the same command.
+
+## Quick start
+
+No cluster is needed. [examples/vulnerable-agent.yaml](examples/vulnerable-agent.yaml) breaks every rule at least once:
+
+```sh
+kubectl agentguard audit -f examples/vulnerable-agent.yaml --iam-dir examples/iam --all-subjects
+```
+
+The output, with some rows left out (all of it is in [examples/expected/audit.txt](examples/expected/audit.txt)):
+
+```
+SEVERITY  RULE   SUBJECT                                         SCOPE   FINDING
+CRITICAL  AG002  ServiceAccount/agents/ai-agent                  agents  can use pods/exec and read Secrets: create on pods/exec in namespace agents, through RoleBinding/agents/ag002-exec-into-pods to Role/agents/ag002-exec-into-pods
+[...]
+HIGH      AG007  ServiceAccount/agents/ag007-pod-identity-agent  -       can assume IAM role ag007-pod-identity-agent: policy aws_iam_role_policy.ag007_pod_identity (statement ProvisionAgents) allows eks:CreatePodIdentityAssociation, iam:PassRole without a condition on eks-cluster-name, kubernetes-namespace (role trust policy: pod-identity)
+HIGH      AG005  ServiceAccount/agents/ai-agent                  agents  can read Secrets without a name restriction: get, list on secrets in namespace agents, through RoleBinding/agents/ag005-read-every-secret to Role/agents/ag005-read-every-secret
+[...]
+MEDIUM    AG008  ServiceAccount/agents/ai-agent                  -       its token is mounted into Deployment/agents/ag008-mounts-the-token, which gives it the permissions behind AG002, AG005; whether a workload uses the token cannot be determined statically
+
+9 findings (4 critical, 4 high, 1 medium, 0 low) in 7 of 7 audited subjects; 0 subjects skipped
+```
+
+The exit code is 2, because there are findings. The same agent with only what it needs passes with exit code 0:
+
+```sh
+kubectl agentguard audit -f examples/fixed-agent.yaml --all-subjects
+```
+
+```
+No findings in 1 audited subject; 0 subjects skipped
+```
+
+Against the cluster of your current kubeconfig context:
+
+```sh
+kubectl agentguard audit -A
+```
+
+## Commands
+
+### audit
+
+Reports every finding for the selected subjects.
+
+| Flag | Meaning |
+|---|---|
+| `-f`, `--filename` | Manifest file or directory to read instead of a cluster. Repeatable; `-` is standard input. |
+| `-n`, `--namespace` | Audit one namespace. See [Which subjects are audited](#which-subjects-are-audited). |
+| `-A`, `--all-namespaces` | Audit every namespace. Wins over `-n`; the default with `-f`. |
+| `--all-subjects` | Audit every subject, not only those that look like an agent or automation. |
+| `--agent-label` | Audit the ServiceAccounts that match a label selector, or whose workloads do. |
+| `--subject` | Audit only this subject. Repeatable. |
+| `--iam-dir` | Directory with Terraform or JSON IAM policies, for AG007. |
+| `--fail-on` | Lowest severity that makes the exit code 2: `low` (default), `medium`, `high`, `critical`. Findings below it are still printed. |
+| `--strict` | Exit with 1 when there is a warning, which means that some input could not be audited. |
+| `-o`, `--output` | `table` (default), `json`, `yaml`, `sarif`. |
+
+`--subject`, `--agent-label` and `--all-subjects` exclude each other.
+
+### explain
+
+```sh
+kubectl agentguard explain agents/ai-agent -f examples/vulnerable-agent.yaml
+```
+
+Shows one subject: its workloads, the chain from subject to binding to role, its effective permissions including those inherited from groups, its escalation paths, its blast radius and its findings. From the output of this command:
+
+```
+Subject:       ServiceAccount/agents/ai-agent
+Blast radius:  CRITICAL
+
+[...]
+
+Bindings:
+  ServiceAccount/agents/ai-agent -> RoleBinding/agents/ag002-exec-into-pods -> Role/agents/ag002-exec-into-pods  (scope agents)
+  ServiceAccount/agents/ai-agent -> RoleBinding/agents/ag005-read-every-secret -> Role/agents/ag005-read-every-secret  (scope agents)
+
+[...]
+
+Escalation paths:
+  exec-into: can run commands in pods in namespace agents and use their ServiceAccount tokens
+    through RoleBinding/agents/ag002-exec-into-pods -> Role/agents/ag002-exec-into-pods  (scope agents)
+    reaches ServiceAccount/agents/cleanup (HIGH)
+    reaches ServiceAccount/agents/debug-agent (CRITICAL)
+    reaches ServiceAccount/agents/gitops-bot (CRITICAL)
+    reaches ServiceAccount/agents/ops-agent (CRITICAL)
+```
+
+The blast radius is the highest of three things: the severity of the subject's findings, MEDIUM if it has any escalation path, and the blast radius of the ServiceAccounts that those paths reach in one step. It is LOW otherwise.
+
+Flags: `-f`, `--iam-dir`, `-o table|json|yaml`.
+
+### suggest
+
+```sh
+kubectl agentguard suggest agents/ai-agent -f examples/vulnerable-agent.yaml
+```
+
+Prints Role and ClusterRole YAML that keeps what the subject is granted directly, minus what AG001-AG006 flag. `get` on all Secrets becomes `get` on the Secrets that the subject's workloads reference, wildcard resources and API groups become what the built-in read-only `view` rules allow of them, and wildcard verbs become `get`, `list`, `watch`. Comments at the top say what was removed and why, and which old bindings to delete:
+
+```
+# Removed:
+# - AG002, scope agents: verbs create; resources pods/exec; API groups ""
+#   why: Pod exec/attach/port-forward combined with secret access or multi-namespace scope
+# - AG005, scope agents: verbs get,list; resources secrets; API groups ""
+#   why: Unscoped secret access or ServiceAccount token minting
+#   replaced by: get on secrets named llm-api-key, vector-db-login in namespace agents
+#
+# Notes:
+# - Replaced by this proposal: RoleBinding/agents/ag002-exec-into-pods (to Role/agents/ag002-exec-into-pods). Delete it.
+# - Replaced by this proposal: RoleBinding/agents/ag005-read-every-secret (to Role/agents/ag005-read-every-secret). Delete it.
+```
+
+Nothing is written to the cluster. The proposal also cannot tell which of the remaining permissions are unused. Review it before you apply it: an agent that needs a removed permission stops working.
+
+Flags: `-f`, `-o yaml|json`.
+
+### version
+
+Prints the version, commit, build date and Go version. `--version` prints the version alone.
+
+### Subjects
+
+`explain`, `suggest` and `--subject` take a ServiceAccount as `agents/ai-agent`, `sa:agents/ai-agent`, `serviceaccount:agents/ai-agent` or `system:serviceaccount:agents:ai-agent`; a user as `user:NAME`; a group as `group:NAME`.
+
+### Global flags
+
+The standard `kubectl` connection flags work on every command, such as `--kubeconfig`, `--context`, `-n`, `--as` and `--request-timeout`. `--no-color` turns off the colors of the table. They are also off when the output is not a terminal or `NO_COLOR` is set. `kubectl-agentguard completion --help` explains shell completion.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | No findings at or above `--fail-on`. Without `--strict`, there may still be warnings. |
+| `2` | `audit` only: findings at or above `--fail-on`. Wins over `--strict`. |
+| `1` | An error: bad usage, unreadable input, no access to the cluster. Also `audit --strict` with warnings and no such findings. |
+
+`explain` and `suggest` exit with 0 or 1, whatever they find.
+
+A warning means that the tool could not resolve something: a role that is not in the files, a policy that Terraform computes, a symbolic link that was not followed. Without `--strict` a warning does not change the exit code, so whatever causes one is a way past a gate.
+
+## Output formats
+
+- `table`: for people. Warnings go to standard error.
+- `json`, `yaml`: the whole report, with the evidence behind every finding, the subjects and the warnings in the document. `schemaVersion` is `v1`.
+- `sarif`: SARIF 2.1.0. A finding points at the file and line of the role, or of the binding when the role is a built-in one. Findings from a cluster or from standard input have no file location. Warnings go to standard error.
+
+## Live and offline mode
+
+With `-f` the tool works offline: it reads only the paths given to `-f` and `--iam-dir`, loads no kubeconfig and uses no network. Without `-f` it lists from the cluster. `--iam-dir` works in both modes.
+
+### Offline
+
+- A directory is read recursively: `*.yaml`, `*.yml` and `*.json`, up to 20 MiB per file. `.git` is skipped, other dot-directories are not.
+- Symbolic links are not followed. One found inside a directory gives a warning if it could hide a manifest; one given as the path itself is an error. Links among the parent directories of a given path are followed. `-f <(command)` works.
+- Objects without `metadata.namespace` are placed in the namespace of `-n`, or else in `default` with a warning.
+- Roles must be in the input. Seven Kubernetes default ClusterRoles are built in: `admin`, `cluster-admin`, `edit`, `view` and the three `system:aggregate-to-*` roles behind them. Any other missing role is a warning.
+
+To audit a chart, render it first:
+
+```sh
+helm template RELEASE ./chart --namespace NAMESPACE | kubectl agentguard audit -f - --all-subjects
+```
+
+In bash and zsh, process substitution works too: `-f <(helm template RELEASE ./chart)`.
+
+Many charts leave out `metadata.namespace`, because `helm install` fills it in. Without `-n` such objects count as being in `default`, so a grant can be reported in the wrong namespace. `-n NAMESPACE` puts them in the right one, but it also limits the audit to that namespace (see [Which subjects are audited](#which-subjects-are-audited)).
+
+### Live
+
+A live audit needs `list` on these resources:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentguard
+rules:
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [roles, rolebindings, clusterroles, clusterrolebindings]
+  verbs: [list]
+- apiGroups: [""]
+  resources: [serviceaccounts, pods]
+  verbs: [list]
+- apiGroups: [apps]
+  resources: [deployments, statefulsets, daemonsets, replicasets]
+  verbs: [list]
+- apiGroups: [batch]
+  resources: [jobs, cronjobs]
+  verbs: [list]
+```
+
+The integration tests run the tool as a user that has exactly these permissions.
+
+- RBAC objects are always listed in the whole cluster. ServiceAccounts and workloads are listed in the audited namespace only, or everywhere with `-A`. If any of the RBAC objects or the ServiceAccounts cannot be listed, the audit stops with exit code 1.
+- Access to workloads is optional. Without it there is a warning, AG008 is incomplete, and subjects are not recognized by their workloads.
+- Without `-A` and `-n`, the namespace of the kubeconfig context is audited.
+
+## Rules
+
+The rules look at what the subject is granted directly and through the groups that Kubernetes puts it in.
+
+| ID | Severity | What triggers it |
+|---|---|---|
+| AG001 | CRITICAL | `create`, `patch` or `update` on `pods/dynamic` (Kubernetes 1.38) or `pods/ephemeralcontainers`. The API server accepts only `patch` and `update` there; a grant of `create` alone is flagged, and the message says that it has no effect today. |
+| AG002 | CRITICAL | `create` or `get` on `pods/exec`, `pods/attach` or `pods/portforward`, when the subject also has `get`, `list` or `watch` on any Secret, or when that pod access is cluster-wide or exists in two or more namespaces. |
+| AG003 | CRITICAL | `*` in the verbs, resources or API groups of a rule (rules for `nonResourceURLs` alone do not count), or a binding to `cluster-admin`. The default binding of `cluster-admin` to `system:masters` is exempt, and nothing else is. |
+| AG004 | CRITICAL | `bind` or `escalate` on roles or clusterroles; `impersonate` on users, groups or serviceaccounts; the constrained impersonation verbs `impersonate:user-info`, `impersonate:serviceaccount`, `impersonate:arbitrary-node` and `impersonate:associated-node`; `create`, `update`, `patch`, `delete` or `deletecollection` on mutating or validating webhook configurations. Each counts only where it has an effect: a RoleBinding cannot grant impersonation of users, for example. |
+| AG005 | HIGH | `get`, `list` or `watch` on Secrets without `resourceNames`, or `create` on `serviceaccounts/token`. |
+| AG006 | HIGH | `delete` or `deletecollection` on statefulsets, persistentvolumeclaims, namespaces or customresourcedefinitions, or on a custom resource that looks like a database by its name. |
+| AG007 | HIGH | Needs `--iam-dir`. An IAM statement that allows `iam:PassRole` or `eks:CreatePodIdentityAssociation` without conditions on both the EKS cluster and the Kubernetes namespace. |
+| AG008 | MEDIUM | A workload that gets the token of a ServiceAccount with its own AG001-AG006 finding: the pod sets `automountServiceAccountToken: true`, or leaves it unset and the ServiceAccount does not set it to `false`. The tool cannot tell whether the workload uses the token. |
+
+A grant of all verbs on all resources in all API groups is reported by AG003 only, not by every rule it would match.
+
+Where a rule differs from its original specification, so that it can be changed back:
+
+- AG001 is wider: it also covers `pods/ephemeralcontainers`, which is the same capability.
+- AG004 flags every `bind`, also one limited by `resourceNames`. The named role can be as powerful as `cluster-admin`; the evidence names it.
+- AG005 is wider: it also covers `get` on Secrets without `resourceNames`.
+- AG007 leaves out roles that are provably not EKS roles, and roles whose trust policy is pinned.
+- AG008 is wider: it also covers the `default` ServiceAccount.
+
+### AG006: names that look like a database
+
+Custom resources named `databases` or `database`, `clusters` in `postgresql.cnpg.io`, and resources whose name contains postgres, mysql, mariadb, mongo, redis, kafka, elasticsearch, opensearch, cassandra, clickhouse, cockroach, dbcluster or dbinstance. API groups that end in `.k8s.io` do not count.
+
+### AG007: what counts as a condition
+
+- On the statement: `aws:PrincipalTag/kubernetes-namespace` together with `aws:PrincipalTag/eks-cluster-name` or `aws:PrincipalTag/eks-cluster-arn`, as a condition key or as a policy variable.
+- On the trust policy of a Pod Identity role: the same tags as `aws:RequestTag/...`.
+- On the trust policy of an IRSA role: a `:sub` condition that names its namespaces. IRSA sessions have no session tags.
+
+Only `StringEquals`, `StringEqualsIgnoreCase` and `StringLike` count for tags, also with `ForAnyValue:`. For `:sub` it is `StringEquals` and `StringLike`. A role is left out when its trust policy was read completely and either every statement that lets EKS in is pinned like this, or none lets EKS in (a Lambda role, for example). Roles with a missing or partly read trust policy are reported, and so are policies that are attached to no role.
+
+The finding is reported on the ServiceAccounts linked to the role, by a Pod Identity association or the `eks.amazonaws.com/role-arn` annotation. Without such a link it is reported on `IAMRole/...` or `IAMPolicy/...`.
+
+`--iam-dir` reads `*.tf`, `*.tofu` and `*.json` files recursively, except in `.git` and `.terraform`. JSON can be a policy document, the output of `aws iam` commands such as `get-account-authorization-details`, or the output of `terraform show -json`. Every directory is a scope of its own: names and addresses resolve only within it. A symbolic link given as `--iam-dir` is refused.
+
+### Terraform in a gate
+
+HCL is read statically. The tool does not run Terraform, so variables, locals, modules and functions other than `jsonencode` stay unresolved, and what depends on them is a warning, not a finding. A gate should therefore also read a plan, in which Terraform has resolved them:
+
+```sh
+terraform plan -out=tfplan
+mkdir -p plan-json
+terraform show -json tfplan > plan-json/plan.json
+kubectl agentguard audit -f manifests/ --iam-dir . --all-subjects
+```
+
+Give the tool the plan and the `*.tf` files, as `--iam-dir .` does here, not the plan alone. In a plan, everything that depends on the ARN of a resource that does not exist yet is unknown. A policy that allows `iam:PassRole` on a role created by the same plan is then only a warning, while the `*.tf` file shows it. The same problem can be reported once for each source. `--strict` fails on whatever either source leaves unresolved, so it fits only a configuration without such warnings; one with a `module` block always has one. A plan can contain sensitive values, so do not publish the JSON.
+
+## Which subjects are audited
+
+By default `audit` selects subjects that look like an AI agent or automation. That is a keyword heuristic on the name of the subject and, for a ServiceAccount, on its namespace, its labels, and the names and label values of its workloads:
+
+- Whole words: ai, rag, bot, bots, ci, cd, cicd, argo, flux, n8n, aider, devin.
+- Anywhere in the text: agent, llm, gpt, mcp, codex, cursor, openhands, ollama, copilot, assistant, openai, anthropic, claude, gemini, bedrock, langchain, langgraph, crewai, autogen, genai, automation, runner, pipeline, deployer, jenkins, tekton, atlantis, terraform, argocd, gitlab, github, airflow, workflow.
+
+The summary line says how many subjects were skipped. To choose otherwise:
+
+- `--all-subjects` audits everything. Against a cluster it skips the identities of Kubernetes' own components; offline it skips nothing.
+- `--agent-label app.kubernetes.io/component=agent` audits the ServiceAccounts whose labels, or whose workloads' labels, match the selector. It selects no users or groups.
+- `--subject agents/ai-agent` audits only what you name.
+
+Except with `--subject`, these are always audited too, if any binding names them: `system:anonymous`, the groups `system:authenticated`, `system:unauthenticated`, `system:serviceaccounts`, `system:serviceaccounts:<namespace>` and `system:masters`. So are subjects with an AG007 finding. A finding that many ServiceAccounts have only through one of these groups is reported once, on the group.
+
+`-n NAMESPACE` limits the ServiceAccounts to those of the namespace and those that a RoleBinding in it names. A ServiceAccount of another namespace that gets its power from a ClusterRoleBinding is then not audited. The groups `system:serviceaccounts:<namespace>` are limited in the same way; users and other groups are not.
+
+A gate should use `--all-subjects`. With the heuristic, a pull request passes by calling its ServiceAccount `web`.
+
+## GitHub Action
+
+The Action audits the manifests of a checkout, writes SARIF and fails the job on findings. It has not yet run on GitHub. Its script is tested locally, with a stub in place of the release download.
+
+```yaml
+name: agentguard
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # for the upload
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Audit agent permissions
+        id: agentguard
+        uses: alexremn/kubectl-agentguard/action@v0.1.0
+        with:
+          paths: |
+            manifests
+            deploy/rbac.yaml
+          fail-on: high
+
+      - name: Upload the findings to code scanning
+        if: ${{ !cancelled() && steps.agentguard.outputs.sarif-file != '' }}
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ steps.agentguard.outputs.sarif-file }}
+```
+
+`v0.1.0` stands for a release; there is none yet. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
+
+### Inputs
+
+| Input | Default | Meaning |
+|---|---|---|
+| `paths` | required | Manifest files or directories, one per line. Standard input is not supported. |
+| `iam-dir` | | Directory of Terraform or JSON IAM policies. |
+| `namespace` | | Audit only this namespace, and place objects without `metadata.namespace` in it. |
+| `fail-on` | `low` | Lowest severity that fails the job. |
+| `all-subjects` | `true` | Audit every subject. `false` uses the keyword heuristic. |
+| `agent-label` | | Label selector of the ServiceAccounts to audit. When set, `all-subjects` is ignored. |
+| `strict` | `false` | Also fail the job, with exit code 1, when the audit has warnings. |
+| `sarif-file` | `agentguard.sarif` | Where to write the SARIF. The directory must exist; an existing file is replaced. |
+| `version` | the ref of the Action | Release to install. Set it when you reference the Action by commit SHA or branch. |
+| `binary` | | Path of an existing `kubectl-agentguard`; skips the download. |
+| `token` | `github.token` | Token for the release download. The audit does not get it. |
+
+### Outputs
+
+| Output | Meaning |
+|---|---|
+| `exit-code` | Exit code of the audit: 0, 1 or 2. Empty when no audit ran. |
+| `sarif-file` | Path of the SARIF result. Empty when the exit code is 1. |
+
+### Using it as a gate
+
+- Reference the Action by a release tag or, better, by the full commit SHA of one, and then set `version` to the tag. A tag can be moved; a commit cannot.
+- On `pull_request`, GitHub runs the workflow file of the pull request, so its author can edit the gate away. Run it from a workflow that the pull request cannot rewrite, such as one that an organization ruleset requires, or make the check required and require a review by the owners of `.github/workflows`.
+- Set `strict: 'true'` if your manifests resolve without warnings. Otherwise a reference to a role that is not in the files passes. Setting `namespace` avoids the warning about objects without one.
+- Render Helm charts in an earlier step and name the rendered files in `paths`.
+- `paths` and `iam-dir` may not contain `..`, and may not lead out of the workspace through a symbolic link. A link given as the path itself is refused wherever it leads.
+- Linux and macOS runners are supported, X64 and ARM64. Windows runners are not.
+- The archive is checked against the `checksums.txt` of the same release. That detects a corrupted or swapped archive, not a compromised release.
+
+The upload step can log lines that say "found existing inconsistent fingerprint". They are expected. The tool sets `primaryLocationLineHash` itself, from the rule, the subject and the grants. The uploader would use the source line, and then a grant that becomes wider on the same line would match an alert that was already dismissed.
+
+## Limits
+
+A clean result means that no rule fired on what the tool could read. It does not mean that an agent is safe.
+
+General:
+
+- There is no runtime data. The tool cannot tell which permissions a workload uses, whether it uses its token, or whether a cluster is production.
+- Not covered by any rule: `pods/proxy`, `nodes/proxy`, `get` on Secrets limited by `resourceNames` (unless it comes with AG002's pod access), writes to ValidatingAdmissionPolicy and MutatingAdmissionPolicy, certificate signing, and deletion of PersistentVolumes.
+- Not read: `aws-auth`, EKS access entries, webhook authorizers, ABAC and the Node authorizer.
+- The authenticator decides who is in a group, so it is not visible in RBAC. A user is audited with its own bindings and those of `system:authenticated`. Who is in `system:masters` is unknown.
+- Exec, attach or port-forward in a single namespace without access to Secrets is not a finding. `explain` shows exec and attach as an escalation path.
+- What cannot be resolved is a warning, and a warning changes the exit code only with `--strict`.
+- The keyword heuristic, the database names of AG006 and the recognition of Kubernetes' own identities in a live `--all-subjects` audit are heuristics on names and labels. They can miss and they can match too much.
+- The blast radius follows escalation paths for one step only.
+- A pod that belongs to a controller in the input is folded into it. Labels and Secret names that only the pod has are lost, so a label on such a pod alone does not select its ServiceAccount by the heuristic or by `--agent-label`. `--all-subjects` is not affected.
+- `pods/dynamic` is alpha in Kubernetes 1.38, and there is no test API server for 1.38 yet. AG001 is tested as an RBAC grant, not against the live subresource. The integration tests are set up for Kubernetes 1.34 and 1.37.
+
+Offline:
+
+- Only roles in the files and the seven built-in ones resolve.
+- A symbolic link is refused only as the last component of a path given to `-f` or `--iam-dir`. A parent directory that is a link is followed. The Action checks the whole path against the workspace.
+
+Live:
+
+- With `-n`, ServiceAccounts and workloads are listed in that namespace only. A ServiceAccount of another namespace that a RoleBinding names is audited for its grants, but without AG008, its IAM role annotation and its labels.
+
+AG007:
+
+- Terraform is read statically; see [Terraform in a gate](#terraform-in-a-gate). Values known only after apply are missing from a plan.
+- A tag condition whose value Terraform computes counts as a condition.
+- If an address is defined more than once, for example in an override file, all definitions are audited together without their `Deny` statements, with a warning. Terraform would merge them.
+- Only a `Deny` without conditions on all resources is taken into account. Permission boundaries and service control policies are not.
+- In JSON input, managed policies are audited on their own and not through the roles they are attached to, so a pinned trust policy does not clear them. Findings from JSON have no useful line number.
+
+Output:
+
+- `-o yaml` and the values in the YAML of `suggest` escape control characters, but they can still carry bidirectional and zero-width characters from names in the input. The table, JSON, SARIF and the comments of `suggest` cannot.
+
+## Decisions you may want to change
+
+These are choices, not facts, and each can be reversed:
+
+- The wider and different rules listed under [Rules](#rules).
+- Offline, the built-in roles always keep their default rules, even if a manifest defines a smaller `edit`. The input is what a pull request contains, so it is not trusted.
+- AG002 reads "multi-namespace" as cluster-wide or two or more namespaces.
+- `audit` defaults to the keyword heuristic, the Action to all subjects. Both fail on `low` and above by default.
+- Warnings do not fail a run by default. `--strict` was added beyond the original specification.
+- The blast radius counts what the escalation paths reach, which can make it higher than the severity of any finding.
+- `suggest` narrows only what a rule flags and never guesses what is unused.
+- `explain` and `suggest` do not use exit code 2.
+- Dot-directories are read, except `.git` and, for `--iam-dir`, `.terraform`.
+- Windows binaries are built, although the Action does not support Windows runners.
+
+## Development
+
+Everything runs in Docker, so only Docker and `make` are needed.
+
+| Target | What it does |
+|---|---|
+| `make check` | The gate for a commit: `fmt-check`, `vet`, `lint`, `lint-integration`, `test`, `lint-ci`. Also the default target. |
+| `make build`, `make build-linux` | Build `bin/kubectl-agentguard` for the host, or `bin/kubectl-agentguard-linux`. |
+| `make test` | Unit tests with the race detector. Narrow with `PKG=./pkg/audit/... RUN=TestName`. |
+| `make cover` | The same with a coverage floor of 80%. |
+| `make test-integration` | Tests against a real kube-apiserver and etcd (envtest), for each version in `ENVTEST_K8S`. |
+| `make e2e` | Runs the built binary on the examples. |
+| `make sarif-check SARIF=FILE` | Validates a SARIF file against the 2.1.0 schema. Needs network. |
+| `make fmt`, `make fmt-check`, `make vet`, `make lint`, `make lint-integration` | Go formatting and linters. |
+| `make lint-ci` | shellcheck and actionlint. |
+| `make release-check` | Checks `.goreleaser.yaml`. |
+| `make tidy`, `make third-party-licenses`, `make clean` | Housekeeping. |
+
+[docs/architecture.md](docs/architecture.md) describes the code and [examples/README.md](examples/README.md) the examples. Report security problems as [SECURITY.md](SECURITY.md) says.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

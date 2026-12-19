@@ -16,8 +16,9 @@ spec:
   caveats: |
     By default, audit selects subjects whose name, namespace, labels or workloads
     look like an AI agent or automation. Use --all-subjects for the others too.
-    A live audit needs permission to list RBAC objects and ServiceAccounts; list
-    on workloads is optional.
+    A live audit needs permission to list RBAC objects and ServiceAccounts in the
+    whole cluster (ServiceAccounts in one namespace with -n). Permission to list
+    workloads is optional: without it there is a warning, and AG008 is incomplete.
   platforms:
   - selector:
       matchLabels:

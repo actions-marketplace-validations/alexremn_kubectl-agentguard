@@ -7,14 +7,14 @@ author: alexremn
 # (action_yml_test.go enforces this).
 inputs:
   paths:
-    description: Manifest files or directories to audit, one per line. A directory is read recursively (*.yaml, *.yml, *.json). A link in the workspace may not lead out of it. Render Helm charts first.
+    description: Manifest files or directories to audit, one per line. A directory is read recursively (*.yaml, *.yml, *.json). A path may not contain '..', be a symbolic link, or leave the workspace through one. Render Helm charts first.
     required: true
   iam-dir:
-    description: Directory of Terraform or JSON IAM policies to audit together with the manifests. A link in the workspace may not lead out of it.
+    description: Directory of Terraform or JSON IAM policies to audit together with the manifests. The path may not contain '..', be a symbolic link, or leave the workspace through one.
     required: false
     default: ''
   namespace:
-    description: Audit only this namespace. Objects without metadata.namespace are placed in it.
+    description: Audit only the ServiceAccounts of this namespace and those its RoleBindings name. Objects without metadata.namespace are placed in it.
     required: false
     default: ''
   fail-on:
@@ -22,7 +22,7 @@ inputs:
     required: false
     default: low
   all-subjects:
-    description: "'true' audits every subject in the manifests except Kubernetes' built-in identities, 'false' only those whose name, namespace, labels or workloads look like an agent or automation. Ignored when agent-label is set."
+    description: "'true' audits every subject in the manifests, 'false' only those whose name, namespace, labels or workloads look like an agent or automation. Ignored when agent-label is set."
     required: false
     default: 'true'
   agent-label:
@@ -30,7 +30,7 @@ inputs:
     required: false
     default: ''
   strict:
-    description: "'true' fails the job, with exit code 1, when the audit has warnings, meaning that some input could not be fully audited; otherwise warnings are only printed and never fail the job."
+    description: "'true' fails the job, with exit code 1, when the audit has warnings, meaning that some input could not be fully audited; otherwise warnings are only printed and never fail the job. Set namespace to avoid the warning about objects without one."
     required: false
     default: 'false'
   sarif-file:
