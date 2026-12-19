@@ -1,0 +1,167 @@
+package kube
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// newWorkload reduces an object of one of the workloadKinds.
+func newWorkload(obj metav1.Object) Workload {
+	kind, template := podTemplate(obj)
+	labels := map[string]string{}
+	maps.Copy(labels, obj.GetLabels())
+	maps.Copy(labels, template.Labels)
+	return Workload{
+		Ref:            ObjectRef{Kind: kind, Namespace: obj.GetNamespace(), Name: obj.GetName()},
+		ServiceAccount: cmp.Or(template.Spec.ServiceAccountName, template.Spec.DeprecatedServiceAccount, "default"),
+		Automount:      template.Spec.AutomountServiceAccountToken,
+		Labels:         labels,
+		SecretNames:    secretNames(&template.Spec),
+	}
+}
+
+// podTemplate returns the kind of a workload and the pods it runs. Live objects carry no kind of their own.
+func podTemplate(obj metav1.Object) (string, corev1.PodTemplateSpec) {
+	switch o := obj.(type) {
+	case *corev1.Pod:
+		return "Pod", corev1.PodTemplateSpec{Spec: o.Spec}
+	case *appsv1.Deployment:
+		return "Deployment", o.Spec.Template
+	case *appsv1.StatefulSet:
+		return "StatefulSet", o.Spec.Template
+	case *appsv1.DaemonSet:
+		return "DaemonSet", o.Spec.Template
+	case *appsv1.ReplicaSet:
+		return "ReplicaSet", o.Spec.Template
+	case *batchv1.Job:
+		return "Job", o.Spec.Template
+	case *batchv1.CronJob:
+		return "CronJob", o.Spec.JobTemplate.Spec.Template
+	}
+	panic(fmt.Sprintf("kube: %T is not a workload", obj)) // unreachable: both loaders only build the kinds above
+}
+
+// secretNames returns the Secrets a pod reads through its volumes and the environment of its containers.
+func secretNames(spec *corev1.PodSpec) []string {
+	var names []string
+	for i := range spec.Volumes {
+		volume := &spec.Volumes[i]
+		if volume.Secret != nil {
+			names = append(names, volume.Secret.SecretName)
+		}
+		if volume.Projected == nil {
+			continue
+		}
+		for _, projection := range volume.Projected.Sources {
+			if projection.Secret != nil {
+				names = append(names, projection.Secret.Name)
+			}
+		}
+	}
+	containers := slices.Concat(spec.InitContainers, spec.Containers)
+	for i := range containers {
+		for _, env := range containers[i].Env {
+			if env.ValueFrom != nil && env.ValueFrom.SecretKeyRef != nil {
+				names = append(names, env.ValueFrom.SecretKeyRef.Name)
+			}
+		}
+		for _, from := range containers[i].EnvFrom {
+			if from.SecretRef != nil {
+				names = append(names, from.SecretRef.Name)
+			}
+		}
+	}
+	names = slices.DeleteFunc(names, func(name string) bool { return name == "" })
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// ownedWorkload is a workload with the workload that controls it; the zero ObjectRef if there is none.
+type ownedWorkload struct {
+	Workload
+	owner ObjectRef
+}
+
+func controllerOf(obj metav1.Object) ObjectRef {
+	owner := metav1.GetControllerOf(obj)
+	if owner == nil || workloadKinds[groupKind(owner.APIVersion, owner.Kind)] == nil {
+		return ObjectRef{}
+	}
+	return ObjectRef{Kind: owner.Kind, Namespace: obj.GetNamespace(), Name: owner.Name}
+}
+
+// identity is what collapse compares. Automount is kept as text because a pointer would compare by address.
+type identity struct {
+	ref            ObjectRef
+	serviceAccount string
+	automount      string // "true", "false" or "unset"
+}
+
+// collapse drops every workload that a kept one controls, directly or through others: the Pods and ReplicaSets
+// of a Deployment are the Deployment. A manifest can claim any owner, so a workload stays when no owner that runs
+// like it was loaded, or when the claims only lead back to itself. dropped lists the objects of which nothing was
+// kept.
+//
+// "Runs like it" means the same ServiceAccount and Automount: the only workload fields the verdict of a rule
+// (AG008) depends on. Labels and SecretNames are left out on purpose. The labels of a genuine child are a superset
+// of its template's (pod-template-hash), so comparing them would stop real children from collapsing, and both
+// fields only feed subject selection and the scoping of secrets.
+func collapse(workloads []ownedWorkload) (kept []Workload, dropped []ObjectRef) {
+	loaded := make(map[identity]bool, len(workloads))
+	for i := range workloads {
+		loaded[workloads[i].identity()] = true
+	}
+	owned := map[identity][]identity{}
+	var queue []identity // starts with the roots: workloads without a loaded owner
+	for i := range workloads {
+		self, owner := workloads[i].identity(), workloads[i].ownerIdentity()
+		if loaded[owner] {
+			owned[owner] = append(owned[owner], self)
+		} else {
+			queue = append(queue, self)
+		}
+	}
+	hasRoot := map[identity]bool{}
+	for len(queue) > 0 {
+		next := queue[0]
+		queue = queue[1:]
+		if !hasRoot[next] {
+			hasRoot[next] = true
+			queue = append(queue, owned[next]...)
+		}
+	}
+	isKept := map[ObjectRef]bool{}
+	for i := range workloads {
+		if w := &workloads[i]; !hasRoot[w.ownerIdentity()] {
+			kept = append(kept, w.Workload)
+			isKept[w.Ref] = true
+		}
+	}
+	for i := range workloads {
+		if ref := workloads[i].Ref; !isKept[ref] {
+			dropped = append(dropped, ref)
+		}
+	}
+	return kept, dropped
+}
+
+func (w *ownedWorkload) identity() identity { return w.identityOf(w.Ref) }
+
+// ownerIdentity is what the owner must be to stand for w.
+func (w *ownedWorkload) ownerIdentity() identity { return w.identityOf(w.owner) }
+
+func (w *ownedWorkload) identityOf(ref ObjectRef) identity {
+	automount := "unset"
+	if w.Automount != nil {
+		automount = strconv.FormatBool(*w.Automount)
+	}
+	return identity{ref, w.ServiceAccount, automount}
+}

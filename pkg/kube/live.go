@@ -2,9 +2,14 @@ package kube
 
 import (
 	"context"
-	"errors"
+	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/pager"
 )
 
 // LiveOptions limits what LoadLive lists.
@@ -13,7 +18,80 @@ type LiveOptions struct {
 	SkipWorkloads bool
 }
 
+const pageSize = 500
+
+// listing is one resource to list.
+type listing struct {
+	resource string
+	list     pager.ListPageFunc
+}
+
 // LoadLive lists the RBAC objects, ServiceAccounts and workloads of a cluster. It issues no other verb than list.
 func LoadLive(ctx context.Context, client kubernetes.Interface, opts LiveOptions) (*Snapshot, error) {
-	return nil, errors.New("kube.LoadLive: not implemented")
+	c := &collector{snap: &Snapshot{}}
+	for _, l := range accessListings(client, opts.Namespace) {
+		if err := c.list(ctx, l); err != nil {
+			// Without these objects an audit would miss grants and still look clean.
+			return nil, fmt.Errorf("cannot list %s (the audit needs \"list\" on it): %w", l.resource, err)
+		}
+	}
+	if !opts.SkipWorkloads {
+		for _, l := range workloadListings(client, opts.Namespace) {
+			err := c.list(ctx, l)
+			switch {
+			case apierrors.IsForbidden(err) || apierrors.IsNotFound(err):
+				c.snap.Warnings = append(c.snap.Warnings,
+					fmt.Sprintf("cannot list %s: AG008 and workload-based detection are incomplete", l.resource))
+			case err != nil:
+				return nil, fmt.Errorf("cannot list %s: %w", l.resource, err)
+			}
+		}
+	}
+	c.finish()
+	return c.snap, nil
+}
+
+// list adds every object of one resource, or none if any page fails.
+func (c *collector) list(ctx context.Context, l listing) error {
+	objects, _, err := pager.New(l.list).List(ctx, metav1.ListOptions{Limit: pageSize})
+	if err != nil {
+		return err
+	}
+	return meta.EachListItem(objects, func(item runtime.Object) error {
+		obj, err := meta.Accessor(item)
+		if err != nil {
+			return err
+		}
+		c.add(obj)
+		return nil
+	})
+}
+
+// page adapts the List method of a typed client to the pager.
+func page[L runtime.Object](list func(context.Context, metav1.ListOptions) (L, error)) pager.ListPageFunc {
+	return func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) { return list(ctx, opts) }
+}
+
+func accessListings(client kubernetes.Interface, namespace string) []listing {
+	rbac, all := client.RbacV1(), metav1.NamespaceAll
+	return []listing{
+		{"roles.rbac.authorization.k8s.io", page(rbac.Roles(all).List)},
+		{"rolebindings.rbac.authorization.k8s.io", page(rbac.RoleBindings(all).List)},
+		{"clusterroles.rbac.authorization.k8s.io", page(rbac.ClusterRoles().List)},
+		{"clusterrolebindings.rbac.authorization.k8s.io", page(rbac.ClusterRoleBindings().List)},
+		{"serviceaccounts", page(client.CoreV1().ServiceAccounts(namespace).List)},
+	}
+}
+
+func workloadListings(client kubernetes.Interface, namespace string) []listing {
+	apps, batch := client.AppsV1(), client.BatchV1()
+	return []listing{
+		{"cronjobs.batch", page(batch.CronJobs(namespace).List)},
+		{"daemonsets.apps", page(apps.DaemonSets(namespace).List)},
+		{"deployments.apps", page(apps.Deployments(namespace).List)},
+		{"jobs.batch", page(batch.Jobs(namespace).List)},
+		{"pods", page(client.CoreV1().Pods(namespace).List)},
+		{"replicasets.apps", page(apps.ReplicaSets(namespace).List)},
+		{"statefulsets.apps", page(apps.StatefulSets(namespace).List)},
+	}
 }

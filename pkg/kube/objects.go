@@ -1,0 +1,192 @@
+package kube
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	utiljson "k8s.io/apimachinery/pkg/util/json"
+)
+
+// accessKinds and workloadKinds are the kinds an audit reads. The version of an object is ignored: the fields
+// the audit uses are the same in every version these kinds ever had.
+var (
+	accessKinds = map[schema.GroupKind]func() metav1.Object{
+		{Group: "", Kind: "ServiceAccount"}:                   func() metav1.Object { return &corev1.ServiceAccount{} },
+		{Group: rbacv1.GroupName, Kind: "Role"}:               func() metav1.Object { return &rbacv1.Role{} },
+		{Group: rbacv1.GroupName, Kind: "ClusterRole"}:        func() metav1.Object { return &rbacv1.ClusterRole{} },
+		{Group: rbacv1.GroupName, Kind: "RoleBinding"}:        func() metav1.Object { return &rbacv1.RoleBinding{} },
+		{Group: rbacv1.GroupName, Kind: "ClusterRoleBinding"}: func() metav1.Object { return &rbacv1.ClusterRoleBinding{} },
+	}
+	workloadKinds = map[schema.GroupKind]func() metav1.Object{
+		{Group: "", Kind: "Pod"}:                  func() metav1.Object { return &corev1.Pod{} },
+		{Group: "apps", Kind: "Deployment"}:       func() metav1.Object { return &appsv1.Deployment{} },
+		{Group: "apps", Kind: "StatefulSet"}:      func() metav1.Object { return &appsv1.StatefulSet{} },
+		{Group: "apps", Kind: "DaemonSet"}:        func() metav1.Object { return &appsv1.DaemonSet{} },
+		{Group: "apps", Kind: "ReplicaSet"}:       func() metav1.Object { return &appsv1.ReplicaSet{} },
+		{Group: "extensions", Kind: "Deployment"}: func() metav1.Object { return &appsv1.Deployment{} },
+		{Group: "extensions", Kind: "DaemonSet"}:  func() metav1.Object { return &appsv1.DaemonSet{} },
+		{Group: "extensions", Kind: "ReplicaSet"}: func() metav1.Object { return &appsv1.ReplicaSet{} },
+		{Group: "batch", Kind: "Job"}:             func() metav1.Object { return &batchv1.Job{} },
+		{Group: "batch", Kind: "CronJob"}:         func() metav1.Object { return &batchv1.CronJob{} },
+	}
+)
+
+func groupKind(apiVersion, kind string) schema.GroupKind {
+	return schema.FromAPIVersionAndKind(apiVersion, kind).GroupKind()
+}
+
+// loadObject adds the object in raw to the snapshot, or the items of a list. Anything that is not an object
+// of a kind the audit reads is ignored. inherited is the type of list items that state none themselves.
+func (l *loader) loadObject(raw []byte, inherited metav1.TypeMeta, source Source) error {
+	if !bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	apiVersion := cmp.Or(stringField(fields["apiVersion"]), inherited.APIVersion)
+	kind := cmp.Or(stringField(fields["kind"]), inherited.Kind)
+	if apiVersion == "" || kind == "" {
+		return nil
+	}
+	if itemKind, ok := strings.CutSuffix(kind, "List"); ok && fields["items"] != nil {
+		itemType := metav1.TypeMeta{APIVersion: apiVersion, Kind: itemKind}
+		if itemKind == "" { // a plain List mixes kinds
+			itemType = metav1.TypeMeta{}
+		}
+		return l.loadItems(kind, fields["items"], itemType, source)
+	}
+	gk := groupKind(apiVersion, kind)
+	newObject, isWorkload := workloadKinds[gk]
+	if !isWorkload {
+		newObject = accessKinds[gk]
+	}
+	if newObject == nil {
+		return nil
+	}
+	obj := newObject()
+	if err := utiljson.Unmarshal(raw, obj); err != nil {
+		return fmt.Errorf("%s: %w", kind, err)
+	}
+	if isWorkload && obj.GetName() == "" {
+		obj.SetName(obj.GetGenerateName()) // nothing refers to a workload by name, unlike the other kinds
+	}
+	return l.addObject(kind, obj, source)
+}
+
+// ponytail: every nesting level of lists decodes what it contains again, so thousands of nested lists in a large
+// file are slow; walking one generic decode of the document would replace it.
+func (l *loader) loadItems(kind string, raw json.RawMessage, itemType metav1.TypeMeta, source Source) error {
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return fmt.Errorf("items of %s: %w", kind, err)
+	}
+	for i, item := range items {
+		if err := l.loadObject(item, itemType, source); err != nil {
+			return fmt.Errorf("items[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// stringField returns "" for a missing field and for one that is not a string.
+func stringField(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return s
+}
+
+func (l *loader) addObject(kind string, obj metav1.Object, source Source) error {
+	if obj.GetName() == "" {
+		return fmt.Errorf("%s has no metadata.name", kind)
+	}
+	l.recognised++
+	switch obj.(type) {
+	case *rbacv1.ClusterRole, *rbacv1.ClusterRoleBinding:
+		obj.SetNamespace("")
+	default:
+		if obj.GetNamespace() == "" {
+			obj.SetNamespace(cmp.Or(l.defaultNamespace, corev1.NamespaceDefault))
+			l.unnamespaced++
+		}
+	}
+	l.add(obj)
+	ref := ObjectRef{Kind: kind, Namespace: obj.GetNamespace(), Name: obj.GetName()}
+	if _, ok := l.snap.Sources[ref]; !ok {
+		l.snap.Sources[ref] = source
+	}
+	return nil
+}
+
+// collector fills a snapshot. Both loaders use it.
+type collector struct {
+	snap      *Snapshot
+	workloads []ownedWorkload // not in the snapshot before finish: an owner may come after what it owns
+}
+
+func (c *collector) add(obj metav1.Object) {
+	s := c.snap
+	switch o := obj.(type) {
+	case *corev1.ServiceAccount:
+		s.ServiceAccounts = append(s.ServiceAccounts, *o)
+	case *rbacv1.Role:
+		s.Roles = append(s.Roles, *o)
+	case *rbacv1.ClusterRole:
+		s.ClusterRoles = append(s.ClusterRoles, *o)
+	case *rbacv1.RoleBinding:
+		s.RoleBindings = append(s.RoleBindings, *o)
+	case *rbacv1.ClusterRoleBinding:
+		s.ClusterRoleBindings = append(s.ClusterRoleBindings, *o)
+	default:
+		c.workloads = append(c.workloads, ownedWorkload{newWorkload(obj), controllerOf(obj)})
+	}
+}
+
+// finish completes the snapshot after the last add.
+func (c *collector) finish() {
+	s := c.snap
+	kept, dropped := collapse(c.workloads)
+	s.Workloads = kept
+	for _, ref := range dropped {
+		delete(s.Sources, ref)
+	}
+	s.sort()
+}
+
+func (s *Snapshot) sort() {
+	sortObjects(s.ServiceAccounts)
+	sortObjects(s.Roles)
+	sortObjects(s.ClusterRoles)
+	sortObjects(s.RoleBindings)
+	sortObjects(s.ClusterRoleBindings)
+	slices.SortStableFunc(s.Workloads, func(a, b Workload) int {
+		return cmp.Or(
+			cmp.Compare(a.Ref.Namespace, b.Ref.Namespace),
+			cmp.Compare(a.Ref.Name, b.Ref.Name),
+			cmp.Compare(a.Ref.Kind, b.Ref.Kind))
+	})
+}
+
+func sortObjects[T any, P interface {
+	*T
+	metav1.Object
+}](objects []T) {
+	slices.SortStableFunc(objects, func(a, b T) int {
+		return cmp.Or(
+			cmp.Compare(P(&a).GetNamespace(), P(&b).GetNamespace()),
+			cmp.Compare(P(&a).GetName(), P(&b).GetName()))
+	})
+}

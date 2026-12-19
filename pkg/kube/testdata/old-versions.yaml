@@ -1,0 +1,17 @@
+apiVersion: rbac.authorization.k8s.io/v1beta1
+kind: ClusterRole
+metadata: {name: old}
+rules:
+- {apiGroups: ["*"], resources: ["*"], verbs: ["*"]}
+---
+apiVersion: batch/v1beta1
+kind: CronJob
+metadata: {name: nightly, namespace: agents}
+spec:
+  jobTemplate: {spec: {template: {spec: {serviceAccountName: old-sa}}}}
+---
+apiVersion: extensions/v1beta1
+kind: Deployment
+metadata: {name: web, namespace: agents}
+spec:
+  template: {spec: {serviceAccountName: old-sa}}

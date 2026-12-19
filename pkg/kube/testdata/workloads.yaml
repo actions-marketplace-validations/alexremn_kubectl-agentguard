@@ -1,0 +1,72 @@
+apiVersion: v1
+kind: Pod
+metadata: {name: pod, namespace: agents, labels: {app: pod}}
+spec: {serviceAccountName: sa-pod, automountServiceAccountToken: false}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: deployment, namespace: agents, labels: {app: object, team: ml}}
+spec:
+  template:
+    metadata: {labels: {app: template, role: agent}}
+    spec: {serviceAccountName: sa-deployment, serviceAccount: ignored, automountServiceAccountToken: true}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: statefulset, namespace: agents}
+spec: {template: {spec: {serviceAccount: sa-deprecated-field}}}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: daemonset, namespace: agents}
+spec: {template: {spec: {}}}
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata: {name: replicaset, namespace: agents}
+spec: {template: {spec: {serviceAccountName: sa-replicaset}}}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: job, namespace: agents}
+spec: {template: {spec: {serviceAccountName: sa-job}}}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: cronjob, namespace: agents, labels: {app: cron}}
+spec:
+  jobTemplate:
+    spec:
+      template:
+        metadata: {labels: {role: agent}}
+        spec: {serviceAccountName: sa-cronjob}
+---
+# Owned by the ReplicaSet above: the owner is the workload.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: owned-by-replicaset
+  namespace: agents
+  ownerReferences:
+  - {apiVersion: apps/v1, kind: ReplicaSet, name: replicaset, uid: "1", controller: true}
+spec: {serviceAccountName: sa-replicaset}
+---
+# Owned by something that is not in the report: kept.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: owned-by-custom-resource
+  namespace: agents
+  ownerReferences:
+  - {apiVersion: batch.example.com/v1, kind: Job, name: custom, uid: "2", controller: true}
+spec: {}
+---
+# An owner that is not the controller does not run the pod: kept.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: owned-without-controller
+  namespace: agents
+  ownerReferences:
+  - {apiVersion: apps/v1, kind: Deployment, name: deployment, uid: "3"}
+spec: {}
