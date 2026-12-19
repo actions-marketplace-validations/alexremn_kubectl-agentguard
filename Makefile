@@ -131,6 +131,7 @@ release-check:
 # refuses a checkout of another user, which is what a CI runner mounts.
 release-dry-run: third-party-licenses
 	docker run --rm -v "$(CURDIR)":/src -w /src -e HOMEBREW_TAP_GITHUB_TOKEN=unused \
+		-v kubectl-agentguard-gomod:/go/pkg/mod -v kubectl-agentguard-gocache:/root/.cache/go-build \
 		-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
 		$(GORELEASER_IMAGE) release --snapshot --clean --skip=sign
 	cd dist && shasum -a 256 -c checksums.txt

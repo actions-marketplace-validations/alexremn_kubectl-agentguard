@@ -16,7 +16,7 @@ jobs:
     # the public tap. It starts working by itself once the repository is public.
     if: ${{ github.event.repository.private == false }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     permissions:
       contents: write
       id-token: write
