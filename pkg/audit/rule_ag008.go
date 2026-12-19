@@ -1,0 +1,70 @@
+package audit
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/alexremn/kubectl-agentguard/pkg/kube"
+)
+
+// automountFinding returns AG008 for a ServiceAccount with the given AG001 to AG006 findings, or nil when no workload
+// mounts its token.
+func (r *resolver) automountFinding(subject Subject, rbac []Finding) *Finding {
+	if subject.Kind != KindServiceAccount || len(rbac) == 0 {
+		return nil
+	}
+	var evidence []Evidence
+	for _, ref := range r.mountingWorkloads(subject) {
+		evidence = append(evidence, Evidence{
+			Workload: &ref, Source: r.source(ref), Summary: ref.String() + " runs as " + subject.String() + " and automounts its token",
+		})
+	}
+	if len(evidence) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(rbac))
+	for i := range rbac {
+		ids = append(ids, rbac[i].RuleID)
+	}
+	slices.Sort(ids)
+	where, whom := evidence[0].Workload.String(), "it"
+	if more := len(evidence) - 1; more > 0 {
+		where, whom = where+" and "+countMore(more, "workload"), "them"
+	}
+	f := newFinding("AG008", subject, "its token is mounted into "+where+", which gives "+whom+" the permissions behind "+strings.Join(ids, ", ")+
+		"; whether a workload uses the token cannot be determined statically")
+	f.Evidence = evidence
+	return &f
+}
+
+// mountingWorkloads returns the workloads that get subject's token, sorted.
+func (r *resolver) mountingWorkloads(subject Subject) []kube.ObjectRef {
+	byDefault := r.automountsByDefault(subject)
+	var refs []kube.ObjectRef
+	for _, w := range r.workloads[subject] {
+		if w.Automount == nil && byDefault || w.Automount != nil && *w.Automount {
+			refs = append(refs, w.Ref)
+		}
+	}
+	return sortedRefs(refs)
+}
+
+// automountsByDefault reports what the ServiceAccount says about pods that leave the choice to it. When the files define
+// the account twice, one definition that mounts is enough.
+func (r *resolver) automountsByDefault(subject Subject) bool {
+	accounts := r.accounts[subject]
+	if len(accounts) == 0 {
+		return true
+	}
+	for _, sa := range accounts {
+		if sa.AutomountServiceAccountToken == nil || *sa.AutomountServiceAccountToken {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedRefs(refs []kube.ObjectRef) []kube.ObjectRef {
+	slices.SortFunc(refs, compareRefs)
+	return slices.Compact(refs)
+}

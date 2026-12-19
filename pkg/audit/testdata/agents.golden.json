@@ -1,0 +1,1400 @@
+{
+  "findings": [
+    {
+      "ruleId": "AG002",
+      "severity": "CRITICAL",
+      "title": "Pod exec/attach/port-forward combined with secret access or multi-namespace scope",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "can use pods/attach, pods/exec in every namespace and read Secrets: create on pods/attach, pods/exec cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops (and 1 more grant)",
+      "rationale": "The subject can run commands in, attach to or open connections to running pods, and it can also read Secrets or do so in more than one namespace. A prompt-injected or buggy agent can use that to take credentials or to act inside workloads that are not its own.",
+      "remediation": "Remove create and get on pods/exec, pods/attach and pods/portforward. If the agent needs one of them, grant it through a RoleBinding in a single namespace and remove get, list and watch on secrets from the same subject.",
+      "evidence": [
+        {
+          "summary": "create on pods/attach, pods/exec cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/attach",
+            "pods/exec"
+          ],
+          "verbs": [
+            "create"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "create on pods/attach, pods/exec cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops, inherited from Group/system:serviceaccounts:agents",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "via": "Group/system:serviceaccounts:agents",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/attach",
+            "pods/exec"
+          ],
+          "verbs": [
+            "create"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "context": true,
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops, inherited from Group/system:serviceaccounts:agents",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "via": "Group/system:serviceaccounts:agents",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "context": true,
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG003",
+      "severity": "CRITICAL",
+      "title": "Wildcard permissions or cluster-admin",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "holds wildcard permissions: delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops (and 1 more grant)",
+      "rationale": "A * in verbs, resources or API groups grants everything it matches, including what is added to the cluster later, so a prompt-injected or buggy agent is not limited to what its task needs. cluster-admin has * in all three: full control of the cluster, or of one namespace when a RoleBinding grants it.",
+      "remediation": "Replace every * with the exact verbs, resources and API groups the agent needs, and replace a binding to cluster-admin with a binding to a role written that way.",
+      "evidence": [
+        {
+          "summary": "delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops, inherited from Group/system:serviceaccounts:agents",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "via": "Group/system:serviceaccounts:agents",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG004",
+      "severity": "CRITICAL",
+      "title": "RBAC privilege escalation or admission webhook control",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "can bypass the RBAC escalation check: bind on clusterroles (API group rbac.authorization.k8s.io) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops (and 1 more grant)",
+      "rationale": "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce.",
+      "remediation": "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations.",
+      "evidence": [
+        {
+          "summary": "bind on clusterroles (API group rbac.authorization.k8s.io) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "resources": [
+            "clusterroles"
+          ],
+          "verbs": [
+            "bind"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "bind on clusterroles (API group rbac.authorization.k8s.io) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops, inherited from Group/system:serviceaccounts:agents",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "via": "Group/system:serviceaccounts:agents",
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "resources": [
+            "clusterroles"
+          ],
+          "verbs": [
+            "bind"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG001",
+      "severity": "CRITICAL",
+      "title": "Container injection into running pods",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "shop",
+        "name": "ci"
+      },
+      "message": "can add containers to running pods: patch on pods/dynamic in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+      "rationale": "Writing to pods/dynamic (Kubernetes 1.38+) or pods/ephemeralcontainers adds a container to a pod that is already running. A prompt-injected or buggy agent can use it to run code of its choice inside existing pods.",
+      "remediation": "Remove create, patch and update on pods/dynamic and pods/ephemeralcontainers from the role, including wildcard entries such as */dynamic that match them.",
+      "evidence": [
+        {
+          "summary": "patch on pods/dynamic in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/dynamic"
+          ],
+          "verbs": [
+            "patch"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG002",
+      "severity": "CRITICAL",
+      "title": "Pod exec/attach/port-forward combined with secret access or multi-namespace scope",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "shop",
+        "name": "ci"
+      },
+      "message": "can use pods/attach, pods/exec, pods/portforward and read Secrets: create on pods/attach, pods/exec, pods/portforward in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit (and 1 more grant)",
+      "rationale": "The subject can run commands in, attach to or open connections to running pods, and it can also read Secrets or do so in more than one namespace. A prompt-injected or buggy agent can use that to take credentials or to act inside workloads that are not its own.",
+      "remediation": "Remove create and get on pods/exec, pods/attach and pods/portforward. If the agent needs one of them, grant it through a RoleBinding in a single namespace and remove get, list and watch on secrets from the same subject.",
+      "evidence": [
+        {
+          "summary": "create on pods/attach, pods/exec, pods/portforward in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/attach",
+            "pods/exec",
+            "pods/portforward"
+          ],
+          "verbs": [
+            "create"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "get on pods/attach, pods/exec, pods/portforward in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/attach",
+            "pods/exec",
+            "pods/portforward"
+          ],
+          "verbs": [
+            "get"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "get, list, watch on secrets in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ],
+          "context": true,
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG004",
+      "severity": "CRITICAL",
+      "title": "RBAC privilege escalation or admission webhook control",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "shop",
+        "name": "ci"
+      },
+      "message": "can impersonate other identities: impersonate on serviceaccounts in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+      "rationale": "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce.",
+      "remediation": "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations.",
+      "evidence": [
+        {
+          "summary": "impersonate on serviceaccounts in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "serviceaccounts"
+          ],
+          "verbs": [
+            "impersonate"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG001",
+      "severity": "CRITICAL",
+      "title": "Container injection into running pods",
+      "subject": {
+        "kind": "User",
+        "name": "alice"
+      },
+      "message": "can add containers to running pods: patch on pods/dynamic in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+      "rationale": "Writing to pods/dynamic (Kubernetes 1.38+) or pods/ephemeralcontainers adds a container to a pod that is already running. A prompt-injected or buggy agent can use it to run code of its choice inside existing pods.",
+      "remediation": "Remove create, patch and update on pods/dynamic and pods/ephemeralcontainers from the role, including wildcard entries such as */dynamic that match them.",
+      "evidence": [
+        {
+          "summary": "patch on pods/dynamic in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/dynamic"
+          ],
+          "verbs": [
+            "patch"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG002",
+      "severity": "CRITICAL",
+      "title": "Pod exec/attach/port-forward combined with secret access or multi-namespace scope",
+      "subject": {
+        "kind": "User",
+        "name": "alice"
+      },
+      "message": "can use pods/attach, pods/exec, pods/portforward and read Secrets: create on pods/attach, pods/exec, pods/portforward in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit (and 1 more grant)",
+      "rationale": "The subject can run commands in, attach to or open connections to running pods, and it can also read Secrets or do so in more than one namespace. A prompt-injected or buggy agent can use that to take credentials or to act inside workloads that are not its own.",
+      "remediation": "Remove create and get on pods/exec, pods/attach and pods/portforward. If the agent needs one of them, grant it through a RoleBinding in a single namespace and remove get, list and watch on secrets from the same subject.",
+      "evidence": [
+        {
+          "summary": "create on pods/attach, pods/exec, pods/portforward in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/attach",
+            "pods/exec",
+            "pods/portforward"
+          ],
+          "verbs": [
+            "create"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "get on pods/attach, pods/exec, pods/portforward in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/attach",
+            "pods/exec",
+            "pods/portforward"
+          ],
+          "verbs": [
+            "get"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "get, list, watch on secrets in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ],
+          "context": true,
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG004",
+      "severity": "CRITICAL",
+      "title": "RBAC privilege escalation or admission webhook control",
+      "subject": {
+        "kind": "User",
+        "name": "alice"
+      },
+      "message": "can impersonate other identities: impersonate on serviceaccounts in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+      "rationale": "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce.",
+      "remediation": "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations.",
+      "evidence": [
+        {
+          "summary": "impersonate on serviceaccounts in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "serviceaccounts"
+          ],
+          "verbs": [
+            "impersonate"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG002",
+      "severity": "CRITICAL",
+      "title": "Pod exec/attach/port-forward combined with secret access or multi-namespace scope",
+      "subject": {
+        "kind": "Group",
+        "name": "system:serviceaccounts:agents"
+      },
+      "message": "can use pods/attach, pods/exec in every namespace and read Secrets: create on pods/attach, pods/exec cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+      "rationale": "The subject can run commands in, attach to or open connections to running pods, and it can also read Secrets or do so in more than one namespace. A prompt-injected or buggy agent can use that to take credentials or to act inside workloads that are not its own.",
+      "remediation": "Remove create and get on pods/exec, pods/attach and pods/portforward. If the agent needs one of them, grant it through a RoleBinding in a single namespace and remove get, list and watch on secrets from the same subject.",
+      "evidence": [
+        {
+          "summary": "create on pods/attach, pods/exec cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "pods/attach",
+            "pods/exec"
+          ],
+          "verbs": [
+            "create"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "context": true,
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG003",
+      "severity": "CRITICAL",
+      "title": "Wildcard permissions or cluster-admin",
+      "subject": {
+        "kind": "Group",
+        "name": "system:serviceaccounts:agents"
+      },
+      "message": "holds wildcard permissions: delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+      "rationale": "A * in verbs, resources or API groups grants everything it matches, including what is added to the cluster later, so a prompt-injected or buggy agent is not limited to what its task needs. cluster-admin has * in all three: full control of the cluster, or of one namespace when a RoleBinding grants it.",
+      "remediation": "Replace every * with the exact verbs, resources and API groups the agent needs, and replace a binding to cluster-admin with a binding to a role written that way.",
+      "evidence": [
+        {
+          "summary": "delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG004",
+      "severity": "CRITICAL",
+      "title": "RBAC privilege escalation or admission webhook control",
+      "subject": {
+        "kind": "Group",
+        "name": "system:serviceaccounts:agents"
+      },
+      "message": "can bypass the RBAC escalation check: bind on clusterroles (API group rbac.authorization.k8s.io) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+      "rationale": "bind and escalate lift the check that stops a subject from granting permissions it does not hold, and impersonate lets it act as another identity, so a prompt-injected or buggy agent can go beyond its own role. Write access to admission webhook configurations lets it intercept, reject or alter API requests, or switch off the checks that webhooks enforce.",
+      "remediation": "Remove the escalate and impersonate verbs, and remove bind or limit it with resourceNames to roles other than cluster-admin, admin and edit. Remove create, update, patch, delete and deletecollection on mutatingwebhookconfigurations and validatingwebhookconfigurations.",
+      "evidence": [
+        {
+          "summary": "bind on clusterroles (API group rbac.authorization.k8s.io) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            "rbac.authorization.k8s.io"
+          ],
+          "resources": [
+            "clusterroles"
+          ],
+          "verbs": [
+            "bind"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG005",
+      "severity": "HIGH",
+      "title": "Unscoped secret access or ServiceAccount token minting",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "can read Secrets without a name restriction: get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops (and 1 more grant)",
+      "rationale": "get, list or watch on secrets without resourceNames lets a prompt-injected or buggy agent read any Secret in the scope of the grant, not only its own. create on serviceaccounts/token lets it obtain tokens for other ServiceAccounts and act with their permissions.",
+      "remediation": "Grant only get on secrets, with resourceNames listing the Secrets the agent needs, and remove list and watch. Remove create on serviceaccounts/token.",
+      "evidence": [
+        {
+          "summary": "get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops, inherited from Group/system:serviceaccounts:agents",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "via": "Group/system:serviceaccounts:agents",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG006",
+      "severity": "HIGH",
+      "title": "Destructive access to stateful workloads or namespaces",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "can delete statefulsets: delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops (and 1 more grant)",
+      "rationale": "delete or deletecollection on StatefulSets, PersistentVolumeClaims, namespaces, CustomResourceDefinitions or database custom resources lets a prompt-injected or buggy agent remove stateful workloads and their data. Deleting a namespace deletes everything in it, and deleting a CustomResourceDefinition deletes every object of that kind.",
+      "remediation": "Remove delete and deletecollection on these resources from the role. If a task needs such a deletion, run it under a separate identity that the agent cannot use.",
+      "evidence": [
+        {
+          "summary": "delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        },
+        {
+          "summary": "delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops, inherited from Group/system:serviceaccounts:agents",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "via": "Group/system:serviceaccounts:agents",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG005",
+      "severity": "HIGH",
+      "title": "Unscoped secret access or ServiceAccount token minting",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "shop",
+        "name": "ci"
+      },
+      "message": "can read Secrets without a name restriction and mint ServiceAccount tokens: get, list, watch on secrets in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit (and 1 more grant)",
+      "rationale": "get, list or watch on secrets without resourceNames lets a prompt-injected or buggy agent read any Secret in the scope of the grant, not only its own. create on serviceaccounts/token lets it obtain tokens for other ServiceAccounts and act with their permissions.",
+      "remediation": "Grant only get on secrets, with resourceNames listing the Secrets the agent needs, and remove list and watch. Remove create on serviceaccounts/token.",
+      "evidence": [
+        {
+          "summary": "get, list, watch on secrets in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "create on serviceaccounts/token in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "serviceaccounts/token"
+          ],
+          "verbs": [
+            "create"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG006",
+      "severity": "HIGH",
+      "title": "Destructive access to stateful workloads or namespaces",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "shop",
+        "name": "ci"
+      },
+      "message": "can delete persistentvolumeclaims, statefulsets: delete, deletecollection on persistentvolumeclaims in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit (and 1 more grant)",
+      "rationale": "delete or deletecollection on StatefulSets, PersistentVolumeClaims, namespaces, CustomResourceDefinitions or database custom resources lets a prompt-injected or buggy agent remove stateful workloads and their data. Deleting a namespace deletes everything in it, and deleting a CustomResourceDefinition deletes every object of that kind.",
+      "remediation": "Remove delete and deletecollection on these resources from the role. If a task needs such a deletion, run it under a separate identity that the agent cannot use.",
+      "evidence": [
+        {
+          "summary": "delete, deletecollection on persistentvolumeclaims in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "delete",
+            "deletecollection"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "delete, deletecollection on statefulsets (API group apps) in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "statefulsets"
+          ],
+          "verbs": [
+            "delete",
+            "deletecollection"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG005",
+      "severity": "HIGH",
+      "title": "Unscoped secret access or ServiceAccount token minting",
+      "subject": {
+        "kind": "User",
+        "name": "alice"
+      },
+      "message": "can read Secrets without a name restriction and mint ServiceAccount tokens: get, list, watch on secrets in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit (and 1 more grant)",
+      "rationale": "get, list or watch on secrets without resourceNames lets a prompt-injected or buggy agent read any Secret in the scope of the grant, not only its own. create on serviceaccounts/token lets it obtain tokens for other ServiceAccounts and act with their permissions.",
+      "remediation": "Grant only get on secrets, with resourceNames listing the Secrets the agent needs, and remove list and watch. Remove create on serviceaccounts/token.",
+      "evidence": [
+        {
+          "summary": "get, list, watch on secrets in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list",
+            "watch"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "create on serviceaccounts/token in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "serviceaccounts/token"
+          ],
+          "verbs": [
+            "create"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG006",
+      "severity": "HIGH",
+      "title": "Destructive access to stateful workloads or namespaces",
+      "subject": {
+        "kind": "User",
+        "name": "alice"
+      },
+      "message": "can delete persistentvolumeclaims, statefulsets: delete, deletecollection on persistentvolumeclaims in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit (and 1 more grant)",
+      "rationale": "delete or deletecollection on StatefulSets, PersistentVolumeClaims, namespaces, CustomResourceDefinitions or database custom resources lets a prompt-injected or buggy agent remove stateful workloads and their data. Deleting a namespace deletes everything in it, and deleting a CustomResourceDefinition deletes every object of that kind.",
+      "remediation": "Remove delete and deletecollection on these resources from the role. If a task needs such a deletion, run it under a separate identity that the agent cannot use.",
+      "evidence": [
+        {
+          "summary": "delete, deletecollection on persistentvolumeclaims in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "persistentvolumeclaims"
+          ],
+          "verbs": [
+            "delete",
+            "deletecollection"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        },
+        {
+          "summary": "delete, deletecollection on statefulsets (API group apps) in namespace shop, through RoleBinding/shop/editor to ClusterRole/edit",
+          "binding": {
+            "kind": "RoleBinding",
+            "namespace": "shop",
+            "name": "editor"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "edit"
+          },
+          "scope": "shop",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "statefulsets"
+          ],
+          "verbs": [
+            "delete",
+            "deletecollection"
+          ],
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 49
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG005",
+      "severity": "HIGH",
+      "title": "Unscoped secret access or ServiceAccount token minting",
+      "subject": {
+        "kind": "Group",
+        "name": "system:serviceaccounts:agents"
+      },
+      "message": "can read Secrets without a name restriction: get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+      "rationale": "get, list or watch on secrets without resourceNames lets a prompt-injected or buggy agent read any Secret in the scope of the grant, not only its own. create on serviceaccounts/token lets it obtain tokens for other ServiceAccounts and act with their permissions.",
+      "remediation": "Grant only get on secrets, with resourceNames listing the Secrets the agent needs, and remove list and watch. Remove create on serviceaccounts/token.",
+      "evidence": [
+        {
+          "summary": "get, list on secrets cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            ""
+          ],
+          "resources": [
+            "secrets"
+          ],
+          "verbs": [
+            "get",
+            "list"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG006",
+      "severity": "HIGH",
+      "title": "Destructive access to stateful workloads or namespaces",
+      "subject": {
+        "kind": "Group",
+        "name": "system:serviceaccounts:agents"
+      },
+      "message": "can delete statefulsets: delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+      "rationale": "delete or deletecollection on StatefulSets, PersistentVolumeClaims, namespaces, CustomResourceDefinitions or database custom resources lets a prompt-injected or buggy agent remove stateful workloads and their data. Deleting a namespace deletes everything in it, and deleting a CustomResourceDefinition deletes every object of that kind.",
+      "remediation": "Remove delete and deletecollection on these resources from the role. If a task needs such a deletion, run it under a separate identity that the agent cannot use.",
+      "evidence": [
+        {
+          "summary": "delete on * (API group apps) cluster-wide, through ClusterRoleBinding/ops to ClusterRole/ops",
+          "binding": {
+            "kind": "ClusterRoleBinding",
+            "name": "ops"
+          },
+          "role": {
+            "kind": "ClusterRole",
+            "name": "ops"
+          },
+          "scope": "*",
+          "apiGroups": [
+            "apps"
+          ],
+          "resources": [
+            "*"
+          ],
+          "verbs": [
+            "delete"
+          ],
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 10
+          },
+          "bindingSource": {
+            "file": "testdata/agents.yaml",
+            "line": 34
+          }
+        }
+      ]
+    },
+    {
+      "ruleId": "AG008",
+      "severity": "MEDIUM",
+      "title": "Privileged ServiceAccount token is automounted into workloads",
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "message": "its token is mounted into Pod/agents/assistant, which gives it the permissions behind AG002, AG003, AG004, AG005, AG006; whether a workload uses the token cannot be determined statically",
+      "rationale": "The ServiceAccount has at least one finding from AG001 to AG006 and its token is mounted into the pods that run as it, so a prompt-injected or buggy agent in such a pod can use those permissions. Whether the workload uses the token cannot be determined statically.",
+      "remediation": "If the workload does not call the Kubernetes API, set automountServiceAccountToken: false in its pod spec. If it does, reduce the ServiceAccount's permissions as the other findings describe.",
+      "evidence": [
+        {
+          "summary": "Pod/agents/assistant runs as ServiceAccount/agents/ai-agent and automounts its token",
+          "workload": {
+            "kind": "Pod",
+            "namespace": "agents",
+            "name": "assistant"
+          },
+          "source": {
+            "file": "testdata/agents.yaml",
+            "line": 64
+          }
+        }
+      ]
+    }
+  ],
+  "subjects": [
+    {
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "agents",
+        "name": "ai-agent"
+      },
+      "blastRadius": "CRITICAL",
+      "findings": 6
+    },
+    {
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "shop",
+        "name": "ci"
+      },
+      "blastRadius": "CRITICAL",
+      "findings": 5
+    },
+    {
+      "subject": {
+        "kind": "ServiceAccount",
+        "namespace": "shop",
+        "name": "web"
+      },
+      "blastRadius": "LOW",
+      "findings": 0
+    },
+    {
+      "subject": {
+        "kind": "User",
+        "name": "alice"
+      },
+      "blastRadius": "CRITICAL",
+      "findings": 5
+    },
+    {
+      "subject": {
+        "kind": "Group",
+        "name": "system:serviceaccounts:agents"
+      },
+      "blastRadius": "CRITICAL",
+      "findings": 5
+    }
+  ],
+  "skipped": 0,
+  "warnings": [
+    "ClusterRoleBinding lost references ClusterRole not-in-the-files, which was not found: its grants are unknown"
+  ]
+}

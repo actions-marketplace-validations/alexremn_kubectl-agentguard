@@ -1,0 +1,141 @@
+package audit
+
+import (
+	"fmt"
+	"slices"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+
+	"github.com/alexremn/kubectl-agentguard/pkg/kube"
+)
+
+const (
+	kindRole        = "Role"
+	kindClusterRole = "ClusterRole"
+)
+
+// roleDefinition is a Role or ClusterRole, or the union of its definitions when the files define it more than once.
+type roleDefinition struct {
+	definitions int
+	rules       []rbacv1.PolicyRule
+	labels      []labels.Set
+	aggregates  []labels.Selector
+}
+
+// roleIndex finds the rules behind a roleRef.
+type roleIndex struct {
+	roles    map[kube.ObjectRef]*roleDefinition
+	resolved map[kube.ObjectRef][]rbacv1.PolicyRule // cache of resolve
+	warnings []string
+}
+
+func newRoleIndex(snap *kube.Snapshot) (*roleIndex, error) {
+	index := &roleIndex{roles: map[kube.ObjectRef]*roleDefinition{}, resolved: map[kube.ObjectRef][]rbacv1.PolicyRule{}}
+	for i := range snap.Roles {
+		role := &snap.Roles[i]
+		index.add(kube.ObjectRef{Kind: kindRole, Namespace: role.Namespace, Name: role.Name}, role.Rules, nil, nil)
+	}
+	for i := range snap.ClusterRoles {
+		index.addClusterRole(&snap.ClusterRoles[i])
+	}
+	index.warnAboutDuplicates(snap.Sources)
+	if snap.Offline {
+		if err := index.addBuiltins(); err != nil {
+			return nil, err
+		}
+	}
+	return index, nil
+}
+
+func (x *roleIndex) add(ref kube.ObjectRef, rules []rbacv1.PolicyRule, own labels.Set, aggregates []labels.Selector) {
+	def := x.roles[ref]
+	if def == nil {
+		def = &roleDefinition{}
+		x.roles[ref] = def
+	}
+	def.definitions++
+	def.rules = append(def.rules, rules...)
+	def.labels = append(def.labels, own)
+	def.aggregates = append(def.aggregates, aggregates...)
+}
+
+func (x *roleIndex) addClusterRole(role *rbacv1.ClusterRole) {
+	var aggregates []labels.Selector
+	if role.AggregationRule != nil {
+		for i := range role.AggregationRule.ClusterRoleSelectors {
+			selector, err := metav1.LabelSelectorAsSelector(&role.AggregationRule.ClusterRoleSelectors[i])
+			if err != nil {
+				x.warnings = append(x.warnings, fmt.Sprintf("ClusterRole %s has an invalid aggregationRule selector, which is ignored: %v", role.Name, err))
+				continue
+			}
+			aggregates = append(aggregates, selector)
+		}
+	}
+	x.add(kube.ObjectRef{Kind: kindClusterRole, Name: role.Name}, role.Rules, role.Labels, aggregates)
+}
+
+// addBuiltins adds the default ClusterRoles, also to a definition of the same name in the files: the API server puts
+// missing default permissions back at every start, so a manifest cannot shrink cluster-admin, admin, edit or view.
+func (x *roleIndex) addBuiltins() error {
+	builtins, err := builtinClusterRoles()
+	if err != nil {
+		return err
+	}
+	for i := range builtins {
+		x.addClusterRole(&builtins[i])
+	}
+	return nil
+}
+
+func (x *roleIndex) warnAboutDuplicates(sources map[kube.ObjectRef]kube.Source) {
+	for ref, def := range x.roles {
+		if def.definitions == 1 {
+			continue
+		}
+		first := ""
+		if source, ok := sources[ref]; ok {
+			first = fmt.Sprintf(" (first at %s:%d)", source.File, source.Line)
+		}
+		x.warnings = append(x.warnings, fmt.Sprintf("%s is defined %d times%s: the rules of all definitions are combined", ref, def.definitions, first))
+	}
+}
+
+// resolve returns the rules of a role, including those it aggregates from other ClusterRoles.
+func (x *roleIndex) resolve(ref kube.ObjectRef) ([]rbacv1.PolicyRule, bool) {
+	if x.roles[ref] == nil {
+		return nil, false
+	}
+	if rules, ok := x.resolved[ref]; ok {
+		return rules, true
+	}
+	var rules []rbacv1.PolicyRule
+	visited := map[kube.ObjectRef]bool{}
+	var collect func(kube.ObjectRef)
+	collect = func(ref kube.ObjectRef) {
+		if visited[ref] {
+			return
+		}
+		visited[ref] = true
+		def := x.roles[ref]
+		rules = append(rules, def.rules...)
+		if len(def.aggregates) == 0 {
+			return
+		}
+		for other, candidate := range x.roles {
+			if other.Kind == kindClusterRole && candidate.matchesAny(def.aggregates) {
+				collect(other)
+			}
+		}
+	}
+	collect(ref)
+	x.resolved[ref] = normalizeRules(rules)
+	return x.resolved[ref], true
+}
+
+func (d *roleDefinition) matchesAny(selectors []labels.Selector) bool {
+	return slices.ContainsFunc(selectors, func(s labels.Selector) bool {
+		return slices.ContainsFunc(d.labels, func(l labels.Set) bool { return s.Matches(l) })
+	})
+}

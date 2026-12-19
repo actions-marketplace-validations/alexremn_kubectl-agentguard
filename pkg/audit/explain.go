@@ -1,7 +1,7 @@
 package audit
 
 import (
-	"errors"
+	"fmt"
 
 	"github.com/alexremn/kubectl-agentguard/pkg/eks"
 	"github.com/alexremn/kubectl-agentguard/pkg/kube"
@@ -10,5 +10,31 @@ import (
 // Explain returns everything one subject holds and what it could reach with it. iam may be nil. The error
 // wraps ErrSubjectNotFound when snap does not contain the subject.
 func Explain(snap *kube.Snapshot, iam *eks.Inventory, subject Subject) (*Explanation, error) {
-	return nil, errors.New("audit.Explain: not implemented")
+	r, err := newResolver(snap, iam)
+	if err != nil {
+		return nil, err
+	}
+	if !r.has(subject) {
+		return nil, fmt.Errorf("%w: %s", ErrSubjectNotFound, subject)
+	}
+	a := r.assess(subject, r.iamViolations(iam)[subject])
+	r.addTargets(subject, a.paths)
+	e := &Explanation{
+		Subject: subject, BlastRadius: a.blastRadius, Permissions: []Permission{}, EscalationPaths: a.paths,
+		Findings: r.findings(&a, false), Workloads: []kube.ObjectRef{},
+		Warnings: r.collectWarnings(snap, iam, r.iamWarnings(iam, []Subject{subject})),
+	}
+	grants := r.grants(subject)
+	for i := range grants {
+		g := &grants[i]
+		e.Permissions = append(e.Permissions, Permission{
+			Scope: g.scope(), Binding: g.binding, Role: g.role, Via: g.via, APIGroups: g.rule.APIGroups, Resources: g.rule.Resources,
+			ResourceNames: g.rule.ResourceNames, NonResourceURLs: g.rule.NonResourceURLs, Verbs: append([]string{}, g.rule.Verbs...),
+		})
+	}
+	for _, w := range r.workloads[subject] {
+		e.Workloads = append(e.Workloads, w.Ref)
+	}
+	e.Workloads = sortedRefs(e.Workloads)
+	return e, nil
 }

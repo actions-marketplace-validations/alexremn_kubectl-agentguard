@@ -1,0 +1,72 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: ai-agent, namespace: agents}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: web, namespace: shop}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: ops}
+rules:
+- {apiGroups: [""], resources: [pods/exec, pods/attach], verbs: [create]}
+- {apiGroups: [""], resources: [secrets], verbs: [list, get]}
+- {apiGroups: [apps], resources: ["*"], verbs: [delete]}
+- {apiGroups: [rbac.authorization.k8s.io], resources: [clusterroles], verbs: [bind]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ops-extra
+  labels: {rbac.authorization.k8s.io/aggregate-to-edit: "true"}
+rules:
+- {apiGroups: [""], resources: [pods/dynamic], verbs: [patch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: reader, namespace: shop}
+rules:
+- {apiGroups: [""], resources: [configmaps], verbs: [get]}
+- {apiGroups: [""], resources: [secrets], resourceNames: [web], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: ops}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: ops}
+subjects:
+- {kind: ServiceAccount, name: ai-agent, namespace: agents}
+- {kind: Group, apiGroup: rbac.authorization.k8s.io, name: "system:serviceaccounts:agents"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: lost}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: not-in-the-files}
+subjects:
+- {kind: ServiceAccount, name: ai-agent, namespace: agents}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: editor, namespace: shop}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: edit}
+subjects:
+- {kind: ServiceAccount, name: ci}
+- {kind: User, apiGroup: rbac.authorization.k8s.io, name: alice}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: reader, namespace: shop}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: reader}
+subjects:
+- {kind: ServiceAccount, name: web}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: assistant, namespace: agents}
+spec: {serviceAccountName: ai-agent, containers: []}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: assistant-sealed, namespace: agents}
+spec: {serviceAccountName: ai-agent, automountServiceAccountToken: false, containers: []}
