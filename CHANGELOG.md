@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- A warning when a Pod Identity association has a `target_role_arn` that is not statically known or not a role of `--iam-dir`. The pod gets the credentials of that role, and before it was left out without a word. With `--strict` the warning makes the exit code 1 where it was 0.
+
+## 0.2.2 - 2026-12-21
+
+### Added
+
+- AG010 (HIGH or CRITICAL): creating or changing pods or workloads where another ServiceAccount has an AG001-AG007 or AG009 finding that the subject lacks. A pod can run as any ServiceAccount of its namespace, so before such an agent passed a gate while its blast radius was CRITICAL. The finding has the severity of the highest finding it reaches, so `--fail-on critical` catches an agent that can run pods as an AWS administrator. Creating pods without such a gain is still no finding. An audit can therefore fail where it passed.
+- `suggest` also removes the pod and workload access that AG010 flags, so rebinding to its roles still leaves no finding.
+
 ## 0.2.1 - 2026-12-21
 
 ### Added
