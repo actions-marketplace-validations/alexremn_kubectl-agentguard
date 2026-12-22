@@ -210,9 +210,10 @@ func Rules() []Rule {
 				"If it must manage IAM, name the roles, users or policies in Resource, and never its own role, or require a permissions boundary with a condition on iam:PermissionsBoundary.",
 		},
 		{
-			ID: "AG010", Severity: SeverityHigh,
+			// The highest that a finding can have: GitHub ranks the results of a rule by the severity of the rule.
+			ID: "AG010", Severity: SeverityCritical,
 			Title: "Creating pods or workloads gives the power of a more privileged ServiceAccount",
-			Rationale: "The subject can create or change pods, Deployments, Jobs or other workloads where a ServiceAccount has findings from AG001 to AG007 or AG009 that the subject does not have. " +
+			Rationale: "The subject can create pods, Deployments, Jobs or other workloads, or change existing ones, where a ServiceAccount has findings from AG001 to AG007 or AG009 that the subject does not have. " +
 				"A pod can run as any ServiceAccount of its namespace, so a prompt-injected or buggy agent can start one as that account and use its permissions in Kubernetes and AWS. " +
 				"The finding takes the severity of the highest finding it reaches.",
 			Remediation: "Run the agent's workloads in a namespace without privileged ServiceAccounts, or reduce the permissions of the ServiceAccounts that the finding names. " +
@@ -262,6 +263,12 @@ type IAMEvidence struct {
 	Actions []string `json:"actions"`
 	Missing []string `json:"missing"`
 	Trust   string   `json:"trust"`
+
+	Resources  []string `json:"resources,omitempty"`  // of the statement
+	Conditions []string `json:"conditions,omitempty"` // of the statement: none of them limits it enough
+	Denies     []string `json:"denies,omitempty"`     // the Deny statements of the policy about the same actions: they leave some of it open
+	// The statements of the trust policy of Role, and those of the roles in Via with their name in front.
+	TrustPolicy []string `json:"trustPolicy,omitempty"`
 }
 
 // Finding is one rule that fired for one subject, with every fact that made it fire.

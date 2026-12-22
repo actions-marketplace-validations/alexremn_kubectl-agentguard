@@ -28,7 +28,11 @@ type Statement struct {
 	Effect     string // "Allow" or "Deny"
 	Actions    []string
 	NotActions []string
-	Resources  []string            // Resource entries only (NotResource is not kept)
+	Resources  []string // Resource entries only
+
+	// The entries of NotResource and NotPrincipal as texts. No rule reads them, but changing them changes what is allowed.
+	NotResources, NotPrincipals []string
+
 	Principals map[string][]string // principal type ("Service", "Federated", "AWS", "*") -> identifiers; nil for identity policies
 	Conditions []Condition
 	Source     Source
@@ -76,7 +80,9 @@ type Inventory struct {
 	Associations []Association
 	Warnings     []string
 
-	tags map[*Document]sessionTags // what the associations of a role, by its trust policy, say about its sessions
+	targets []associationTarget       // what Load found, for linkTargets
+	assumed map[*Role][]*Role         // the targets of associations by their role, where the files do not show what allows the step
+	tags    map[*Document]sessionTags // what the associations of a role, by its trust policy, say about its sessions
 }
 
 // Violation is one Allow statement that Check or CheckAdmin reports. The comments on Actions, Missing and Trust are about
@@ -90,6 +96,10 @@ type Violation struct {
 	Missing []string // subset of "eks-cluster-name", "kubernetes-namespace" that no accepted condition pins, sorted
 	Trust   string   // "pod-identity", "irsa", "other" or "none": what the role's trust policy is; never pinned when a Violation exists
 	Source  Source
+
+	Resources  []string // of the statement, as texts
+	Conditions []string // of the statement, as texts: none of them limits it enough
+	Denies     []string // the Deny statements of the policy about the same actions, as texts: they leave some of it open
 }
 
 // RoleNameFromARN returns the role name of an IAM role ARN without its path:

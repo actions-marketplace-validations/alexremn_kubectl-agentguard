@@ -52,12 +52,15 @@ func (n *narrowing) run(candidate []grant) (kept []grant, remaining []string, er
 		all := evaluateRBAC(n.subject, slices.Concat(candidate, n.inherited))
 		findings := slices.DeleteFunc(slices.Clone(all), func(f rbacFinding) bool { return !f.restsOnFirst(len(candidate)) })
 		if len(findings) == 0 { // AG010 last: it compares with what the subject keeps
-			grants, own := slices.Concat(candidate, n.inherited), powers{}
+			grants, own := slices.Concat(candidate, n.inherited), powers{iam: n.r.powersOf(n.subject).iam}
 			for i := range all {
 				own.rbac = append(own.rbac, all[i].Finding)
 			}
 			if runAs := n.r.runAsFinding(n.subject, grants, own); runAs != nil {
 				all = append(all, *runAs)
+				if !runAs.restsOnFirst(len(candidate)) {
+					n.addOwnHalves(runAs, candidate, own)
+				}
 				if runAs.restsOnFirst(len(candidate)) {
 					findings = []rbacFinding{*runAs}
 				}
@@ -77,6 +80,39 @@ func (n *narrowing) run(candidate []grant) (kept []grant, remaining []string, er
 		}
 	}
 	return nil, nil, errors.New("internal error: the suggested roles still have findings")
+}
+
+// addOwnHalves adds to f, which names only inherited grants, the grants of candidate that complete them: create of a pod or
+// Job that is limited to a name allows nothing without patch on that name, see applyHits.
+func (n *narrowing) addOwnHalves(f *rbacFinding, candidate []grant, own powers) {
+	scopes := map[string]bool{}
+	for i := range f.Evidence {
+		scopes[f.Evidence[i].Scope] = true
+	}
+	if inherited := n.r.runAsFinding(n.subject, n.inherited, own); inherited != nil { // reaches some of them by itself
+		for i := range inherited.Evidence {
+			delete(scopes, inherited.Evidence[i].Scope)
+		}
+	}
+	if len(scopes) == 0 {
+		return
+	}
+	scopes[clusterScope] = true // a grant for the whole cluster is one for these too
+	for _, p := range runPodProbes {
+		if !slices.Equal(p.verbs, createVerb) {
+			continue
+		}
+		for i := range candidate {
+			unnamed := candidate[i]
+			unnamed.rule.ResourceNames = nil
+			h, ok := probe{group: p.group, resource: p.resource, verbs: []string{"create", "patch"}}.match(&unnamed)
+			if ok && scopes[candidate[i].scope()] {
+				h.grant = i
+				it := itemsOf(candidate, []hit{h})[0]
+				f.Evidence, f.grants = append(f.Evidence, it.Evidence), append(f.grants, i)
+			}
+		}
+	}
 }
 
 // restsOnFirst reports whether one of the first n grants is flagged, and not only named as context.

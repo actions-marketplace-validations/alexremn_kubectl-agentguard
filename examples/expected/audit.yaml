@@ -8,8 +8,14 @@ findings:
       - '*'
       missing: []
       policy: arn:aws:iam::aws:policy/AdministratorAccess
+      resources:
+      - '*'
       role: ag009-aws-admin-agent
       trust: pod-identity
+      trustPolicy:
+      - Allow sts:AssumeRole, sts:TagSession to Service ["pods.eks.amazonaws.com"]
+        if StringEquals aws:RequestTag/eks-cluster-name ["production"] if StringEquals
+        aws:RequestTag/kubernetes-namespace ["agents"]
     source:
       file: examples/iam/main.tf
       line: 71
@@ -170,11 +176,12 @@ findings:
     its AG009 (and 7 more ServiceAccounts): create, patch on deployments (API group
     apps) in namespace agents, through RoleBinding/agents/ag010-deploy-anything to
     Role/agents/ag010-deploy-anything'
-  rationale: The subject can create or change pods, Deployments, Jobs or other workloads
-    where a ServiceAccount has findings from AG001 to AG007 or AG009 that the subject
-    does not have. A pod can run as any ServiceAccount of its namespace, so a prompt-injected
-    or buggy agent can start one as that account and use its permissions in Kubernetes
-    and AWS. The finding takes the severity of the highest finding it reaches.
+  rationale: The subject can create pods, Deployments, Jobs or other workloads, or
+    change existing ones, where a ServiceAccount has findings from AG001 to AG007
+    or AG009 that the subject does not have. A pod can run as any ServiceAccount of
+    its namespace, so a prompt-injected or buggy agent can start one as that account
+    and use its permissions in Kubernetes and AWS. The finding takes the severity
+    of the highest finding it reaches.
   remediation: Run the agent's workloads in a namespace without privileged ServiceAccounts,
     or reduce the permissions of the ServiceAccounts that the finding names. An admission
     policy that restricts serviceAccountName also closes the path, but the audit does
@@ -351,11 +358,12 @@ findings:
   message: 'can run pods as ServiceAccount/agents/ag009-aws-admin-agent and so get
     its AG009 (and 2 more ServiceAccounts): * on * (API group *) cluster-wide, through
     ClusterRoleBinding/ag003-cluster-admin to ClusterRole/cluster-admin'
-  rationale: The subject can create or change pods, Deployments, Jobs or other workloads
-    where a ServiceAccount has findings from AG001 to AG007 or AG009 that the subject
-    does not have. A pod can run as any ServiceAccount of its namespace, so a prompt-injected
-    or buggy agent can start one as that account and use its permissions in Kubernetes
-    and AWS. The finding takes the severity of the highest finding it reaches.
+  rationale: The subject can create pods, Deployments, Jobs or other workloads, or
+    change existing ones, where a ServiceAccount has findings from AG001 to AG007
+    or AG009 that the subject does not have. A pod can run as any ServiceAccount of
+    its namespace, so a prompt-injected or buggy agent can start one as that account
+    and use its permissions in Kubernetes and AWS. The finding takes the severity
+    of the highest finding it reaches.
   remediation: Run the agent's workloads in a namespace without privileged ServiceAccounts,
     or reduce the permissions of the ServiceAccounts that the finding names. An admission
     policy that restricts serviceAccountName also closes the path, but the audit does
@@ -375,9 +383,14 @@ findings:
       - eks-cluster-name
       - kubernetes-namespace
       policy: examples/iam/irsa-role.json#$.RoleDetailList[0].RolePolicyList[0].PolicyDocument
+      resources:
+      - '*'
       role: ag007-irsa-agent
       sid: PassAnyRole
       trust: irsa
+      trustPolicy:
+      - Allow sts:AssumeRoleWithWebIdentity to Federated ["arn:aws:iam::123456789012:oidc-provider/oidc.eks.eu-west-1.amazonaws.com/id/EXAMPLE"]
+        if StringLike oidc.eks.eu-west-1.amazonaws.com/id/EXAMPLE:sub ["system:serviceaccount:*:*"]
     source:
       file: examples/iam/irsa-role.json
       line: 1
@@ -413,9 +426,13 @@ findings:
       - eks-cluster-name
       - kubernetes-namespace
       policy: aws_iam_role_policy.ag007_pod_identity
+      resources:
+      - '*'
       role: ag007-pod-identity-agent
       sid: ProvisionAgents
       trust: pod-identity
+      trustPolicy:
+      - Allow sts:AssumeRole, sts:TagSession to Service ["pods.eks.amazonaws.com"]
     source:
       file: examples/iam/main.tf
       line: 85

@@ -2,11 +2,31 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.3.0 - 2026-12-22
 
 ### Added
 
-- A warning when a Pod Identity association has a `target_role_arn` that is not statically known or not a role of `--iam-dir`. The pod gets the credentials of that role, and before it was left out without a word. With `--strict` the warning makes the exit code 1 where it was 0.
+- `paths`: how an identity gets to cluster-admin, to every Secret, to administrator access in AWS or to another subject, over any number of steps, with the grant behind each step. `paths --to` answers the reverse, who reaches it.
+- `who-can`: who has a permission, and who can get to it over other identities.
+- `audit --baseline`: leaves out the findings of an earlier audit, so only new or more severe ones fail the run.
+- The evidence of AG007 and AG009 has the resources and conditions of the IAM statement, the `Deny` statements next to it and the trust policy of the role in JSON and YAML.
+- `suggest --iam-dir`: with the IAM files, `suggest` also removes the pod and workload access that AG010 flags because of the AWS role of another ServiceAccount. In 0.2.2 it kept that access, and the entry below that rebinding leaves no finding was wrong for it. Without `--iam-dir` the notes say that those roles were not checked, and a bound ServiceAccount is a warning.
+- A warning when a Pod Identity association has a `target_role_arn` that is not statically known, is known only after apply, names no role of `--iam-dir`, or could also be a powerful role of another directory. The pod gets the credentials of that role, and before it was left out without a word. With `--strict` the warning makes the exit code 1 where it was 0.
+- A target role that trusts its whole account is followed also when the files do not show the policy that allows the step, because the association proves it. An audit can therefore fail where it passed.
+
+### Changed
+
+- The SARIF fingerprint of AG007 and AG009 includes the trust policies, the resources, the conditions and the `Deny` statements next to it, so a dismissed alert no longer hides a widened statement. GitHub opens the alerts of these two rules once more. The key is now `agentguard/v3`.
+
+### Fixed
+
+- AG010 and the escalation path `run-as` missed `patch` and `update` limited by `resourceNames`. A change of one named Deployment, StatefulSet, DaemonSet, ReplicaSet, ReplicationController or CronJob is enough to run a pod as another ServiceAccount. An audit can therefore fail where it passed.
+- AG010 and `run-as` missed `create` together with `patch` on a named pod or Job. Server-side apply creates the object with these two, with any ServiceAccount.
+- `suggest` for a group no longer removes workload access only because the members of the group have the permissions of the group itself.
+- AG010 and `run-as` no longer count `patch` and `update` on Jobs, because the API server refuses to change their pod template.
+- `patch` and `update` on pods can replace the image and not the ServiceAccount. AG010 now says so, and `explain` shows them as the path `exec-into` and not as `run-as`.
+- In SARIF the rule AG010 has the score of a critical one, so GitHub no longer shows its CRITICAL results as high. It shows the HIGH ones as critical too, because the score belongs to the rule.
+- An audit in which very many ServiceAccounts can run pods in each other's place is much faster.
 
 ## 0.2.2 - 2026-12-21
 

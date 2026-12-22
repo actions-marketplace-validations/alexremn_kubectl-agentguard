@@ -21,11 +21,11 @@ remediation plan or fix timeline follows shortly after triage.
 
 ### Live mode: list requests only
 
-Without `-f`, `audit`, `explain` and `suggest` send only `list` requests, and
+Without `-f`, every command that reads a cluster sends only `list` requests, and
 only to the API server named in your kubeconfig: Roles, ClusterRoles,
 RoleBindings, ClusterRoleBindings, ServiceAccounts, Pods, Deployments,
-StatefulSets, DaemonSets, ReplicaSets, Jobs and CronJobs. They never read
-Secrets and never create, change or delete anything. There is no telemetry and
+StatefulSets, DaemonSets, ReplicaSets, Jobs and CronJobs. No command reads
+Secrets or creates, changes or deletes anything. There is no telemetry and
 no background service. A credential plugin configured in your kubeconfig runs
 as it does for `kubectl`.
 
@@ -100,6 +100,6 @@ says how to.
 - Leakage of credentials, tokens or kubeconfig contents into output, logs or
   error messages.
 - A way around the Action's input validation or checksum verification.
-- A dangerous permission that a rule (AG001-AG009) documents but misses, where
+- A dangerous permission that a rule (AG001-AG010) documents but misses, where
   the manifest is written to evade it: for a gate, a false negative is a
   security bug. The gaps listed under "Limits" in the README are known.

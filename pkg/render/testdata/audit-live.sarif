@@ -223,7 +223,7 @@
                 "text": "Creating pods or workloads gives the power of a more privileged ServiceAccount"
               },
               "fullDescription": {
-                "text": "The subject can create or change pods, Deployments, Jobs or other workloads where a ServiceAccount has findings from AG001 to AG007 or AG009 that the subject does not have. A pod can run as any ServiceAccount of its namespace, so a prompt-injected or buggy agent can start one as that account and use its permissions in Kubernetes and AWS. The finding takes the severity of the highest finding it reaches."
+                "text": "The subject can create pods, Deployments, Jobs or other workloads, or change existing ones, where a ServiceAccount has findings from AG001 to AG007 or AG009 that the subject does not have. A pod can run as any ServiceAccount of its namespace, so a prompt-injected or buggy agent can start one as that account and use its permissions in Kubernetes and AWS. The finding takes the severity of the highest finding it reaches."
               },
               "help": {
                 "text": "Run the agent's workloads in a namespace without privileged ServiceAccounts, or reduce the permissions of the ServiceAccounts that the finding names. An admission policy that restricts serviceAccountName also closes the path, but the audit does not read admission policies."
@@ -232,7 +232,7 @@
                 "level": "error"
               },
               "properties": {
-                "security-severity": "8.0",
+                "security-severity": "9.5",
                 "tags": [
                   "security",
                   "kubernetes"
@@ -261,7 +261,7 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v2": "055637d71c7e700feec5cb5c098728981a1bfd8e6e444c593c146408b58d9fdc",
+            "agentguard/v3": "055637d71c7e700feec5cb5c098728981a1bfd8e6e444c593c146408b58d9fdc",
             "primaryLocationLineHash": "055637d71c7e700feec5cb5c098728981a1bfd8e6e444c593c146408b58d9fdc:1"
           },
           "properties": {
@@ -287,7 +287,7 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v2": "555d861a9be2536843cd5e7acd46c2aa6efd2ca91a3b8cca0b110214ac8d692e",
+            "agentguard/v3": "555d861a9be2536843cd5e7acd46c2aa6efd2ca91a3b8cca0b110214ac8d692e",
             "primaryLocationLineHash": "555d861a9be2536843cd5e7acd46c2aa6efd2ca91a3b8cca0b110214ac8d692e:1"
           },
           "properties": {
@@ -313,8 +313,8 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v2": "668973788a0d6af3fb20c770e15d966d591c6715deb791e7e7cfed6319e6b3e5",
-            "primaryLocationLineHash": "668973788a0d6af3fb20c770e15d966d591c6715deb791e7e7cfed6319e6b3e5:1"
+            "agentguard/v3": "479251dccb81f3e97732e82caf176857cec36c6d7fffe75573af705ddb8280dd",
+            "primaryLocationLineHash": "479251dccb81f3e97732e82caf176857cec36c6d7fffe75573af705ddb8280dd:1"
           },
           "properties": {
             "severity": "HIGH",
@@ -339,7 +339,7 @@
             }
           ],
           "partialFingerprints": {
-            "agentguard/v2": "6d4a2b16cbce381a00090164d297d073b43062063a3983d0ec268099e68b2c18",
+            "agentguard/v3": "6d4a2b16cbce381a00090164d297d073b43062063a3983d0ec268099e68b2c18",
             "primaryLocationLineHash": "6d4a2b16cbce381a00090164d297d073b43062063a3983d0ec268099e68b2c18:1"
           },
           "properties": {

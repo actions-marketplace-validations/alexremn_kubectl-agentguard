@@ -12,7 +12,7 @@ import (
 )
 
 // fingerprintKey names the recipe of fingerprint. Change its version with the recipe.
-const fingerprintKey = "agentguard/v2"
+const fingerprintKey = "agentguard/v3"
 
 // gitHubFingerprintKey is the only key that GitHub code scanning reads. Without it GitHub's uploader hashes the
 // source line instead, and a widened grant on the same line would match a dismissed alert. The value takes the
@@ -22,10 +22,13 @@ const gitHubFingerprintKey = "primaryLocationLineHash"
 // fingerprint identifies a finding between two runs: by its rule, its subject and the grants it rests on, so
 // that widening a grant opens a new alert even where the old one was dismissed. Files, lines and wording do
 // not count, and neither does the order of anything.
-func fingerprint(f *audit.Finding) string {
+func fingerprint(f *audit.Finding) string { return hashOf(f, false) }
+
+// hashOf hashes a finding with or without the supporting facts, such as the Secrets that an AG002 can read.
+func hashOf(f *audit.Finding, withContext bool) string {
 	grants := make([]string, 0, len(f.Evidence))
 	for i := range f.Evidence {
-		if !f.Evidence[i].Context {
+		if withContext || !f.Evidence[i].Context {
 			grants = append(grants, encodeGrant(&f.Evidence[i]))
 		}
 	}
@@ -37,7 +40,8 @@ func fingerprint(f *audit.Finding) string {
 func encodeGrant(e *audit.Evidence) string {
 	iam := ""
 	if e.IAM != nil {
-		iam = encodeFields(e.IAM.Role, policyInFile(e.IAM.Policy), e.IAM.Sid, encodeSet(e.IAM.Actions), encodeSet(e.IAM.Missing))
+		iam = encodeFields(e.IAM.Role, policyInFile(e.IAM.Policy), e.IAM.Sid, encodeSet(e.IAM.Actions), encodeSet(e.IAM.Missing),
+			e.IAM.Trust, encodeSet(e.IAM.Resources), encodeSet(e.IAM.Conditions), encodeSet(e.IAM.TrustPolicy), encodeSet(e.IAM.Denies))
 	}
 	return encodeFields(e.Scope, encodeRef(e.Binding), encodeRef(e.Role),
 		encodeSet(e.APIGroups), encodeSet(e.Resources), encodeSet(e.Verbs), encodeSet(e.ResourceNames),
