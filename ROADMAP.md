@@ -10,7 +10,7 @@ Every item keeps two rules: the tool only reads, and what it cannot judge is a w
 - [x] Follow `sts:AssumeRole` from a role that a pod can get to the next roles.
 - [x] Report administrative power in AWS, whatever the trust policy of the role says.
 - [x] A rule for creating pods and workloads that run as a more privileged ServiceAccount (AG010).
-- [ ] Tests against a real EKS cluster with IRSA and Pod Identity.
+- [x] Tests against a real EKS cluster with IRSA and Pod Identity.
 
 ## Later: what related tools can do
 
@@ -19,7 +19,7 @@ The goal is that one tool answers these questions for an agent's identity. The l
 ### v0.3: attack paths, as in [kubesplaining](https://github.com/0hardik1/kubesplaining)
 
 - [x] Paths of several steps from one identity to a target: cluster-admin, the Secrets of `kube-system`, another subject, administrator access in AWS.
-- [ ] The step from a privileged pod to its node and to the other pods there, unless Pod Security forbids it.
+- [x] The step from a privileged pod to its node and to the other pods there, unless Pod Security forbids it.
 - [ ] More targets: root on a node, the identity of a node, the traffic of a Service.
 - [x] Both directions: what can this identity reach, and who can reach this target.
 - [ ] Steps through workload controllers and operators such as Argo CD, Flux and cert-manager.
@@ -48,7 +48,8 @@ The goal is that one tool answers these questions for an agent's identity. The l
 
 - [ ] Save the state of a cluster to a file without Secret values, and audit the file later.
 - [x] A baseline: fail only on findings that are new.
-- [ ] Exceptions with a reason, and your own rules.
+- [x] Exceptions with a reason.
+- [ ] Your own rules.
 - [ ] A patch, and a Kyverno or Gatekeeper policy, for each finding.
 - [ ] References to CIS, the NSA hardening guide and MITRE ATT&CK.
 - [ ] A container image.

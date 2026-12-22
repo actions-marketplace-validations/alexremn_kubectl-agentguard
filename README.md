@@ -16,7 +16,7 @@ What it is not:
 - It does not block or change anything. `suggest` prints a proposal; you decide whether to apply it.
 - It does not find every dangerous permission, and of IAM it knows only what makes an administrator or hands out roles. Access to data, such as S3, Secrets Manager or RDS, is not assessed. Read [Limits](#limits) before you rely on a clean result.
 
-Status: v0.3.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
+Status: v0.5.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
 
 ![audit, explain and suggest on the examples](docs/demo.gif)
 
@@ -112,7 +112,8 @@ Reports every finding for the selected subjects.
 | `--iam-dir` | Directory with Terraform or JSON IAM policies, for AG007 and AG009. |
 | `--fail-on` | Lowest severity that makes the exit code 2: `low` (default), `medium`, `high`, `critical`. Findings below it are still printed. |
 | `--baseline` | Output of an earlier `audit -o json`. Its findings are left out, so only new ones are reported and fail the run. See [A baseline](#a-baseline). |
-| `--strict` | Exit with 1 when there is a warning, which means that some input could not be audited. |
+| `--exceptions` | YAML file with findings that are accepted, each with a reason. They are left out as long as their grants stay the same. See [Exceptions](#exceptions). |
+| `--strict` | Exit with 1 when there is a warning, which means that some input could not be audited or an exception does not hold. |
 | `-o`, `--output` | `table` (default), `json`, `yaml`, `sarif`. |
 
 `--subject`, `--agent-label` and `--all-subjects` exclude each other.
@@ -125,6 +126,31 @@ kubectl agentguard audit -f manifests/ --all-subjects --baseline baseline.json
 ```
 
 A finding is known when the baseline has the same rule and subject with the same grants, and at least the same severity. A grant that became wider is a new finding, also when it is the `Resource` or a condition of an IAM statement, a `Deny` of the same policy, or the trust policy of the role or of one that leads to it (a value that only Terraform knows is not seen, except a reference to a role), and so is one that now reaches more severe power. An AG010 that reaches one more ServiceAccount without a higher severity is not, but the finding that this ServiceAccount has itself is new. Use `--all-subjects`, so that it is audited. Standard error says how many findings were left out. The output of a run with `--baseline` has only the new ones, so do not use it as the next baseline. In a gate, take the file from the target branch: whoever can change it can hide a finding.
+
+#### Exceptions
+
+A baseline hides what was there before. An exception says why one finding is accepted, and for how long:
+
+```yaml
+exceptions:
+- rule: AG006
+  subject: agents/cleanup
+  reason: The nightly job deletes the volumes of closed test environments.
+  grants: g1-db13f40ba03cb8e66ac2e0dd54d20daf
+  expires: 2099-12-31
+```
+
+```sh
+kubectl agentguard audit -f examples/vulnerable-agent.yaml --iam-dir examples/iam --all-subjects --exceptions examples/exceptions.yaml
+```
+
+- `rule`, `subject` and `reason` are required. The subject is written as in [Subjects](#subjects) or as a finding shows it, such as `IAMRole/deployer`.
+- `grants` is a code for the grants that were accepted and the severity of the finding. Leave it out at first: the finding stays, and a warning gives the code for the present grants. When a grant becomes wider, or changes in any other way that a [baseline](#a-baseline) sees, the code no longer fits and the finding is back. A new version of the tool can also change it. An accepted AG010 also covers one more ServiceAccount of the same severity that the subject can run pods as. That ServiceAccount has a finding of its own, so use `--all-subjects`.
+- `expires` is optional: the last day, in UTC, on which the exception holds. After it the finding is back, unless a baseline has it.
+
+Every accepted finding is printed on standard error with its reason, and is in the list `accepted` of the JSON and YAML output. SARIF does not have it. An exception that has expired, that no longer fits or that matches no finding is a warning, so `--strict` fails on it. There is no warning when the rule or the subject was not audited in this run. A ServiceAccount that is gone or misspelt is only noticed with `--all-subjects`, and a user or group only without `-n` too. Whatever is wrong with the file, such as a misspelt field or a missing reason, is an error. The code depends on the input, so use the same `-f` and `--iam-dir` as in the run that printed it. Exceptions are applied before a baseline.
+
+Whoever can change the file can hide a finding. In a gate, take it from the target branch, or list it in `CODEOWNERS` and require the review of code owners in the branch protection.
 
 ### explain
 
@@ -184,7 +210,20 @@ aws-admin: reached by 1 of 1 subject
 | `aws-admin` | An IAM role that AG009 reports, its own or one that it can assume. Needs `--iam-dir`. |
 | a subject | Acting as it, written as in [Subjects](#subjects). |
 
-The steps are running a pod as a ServiceAccount, getting into its pods, minting its token, impersonation, `bind` and `escalate`, mutating admission webhooks, full control of a namespace, and IAM roles. Impersonation gives no credentials, so it does not lead on to the IAM role of a ServiceAccount or to a second impersonation. Only a shortest path for each subject and goal is shown. In a cluster the whole cluster is read, also with `-n`, because a path can lead through any namespace. No path is not proof of safety: see [Limits](#limits).
+The steps are running a pod as a ServiceAccount, getting into its pods, minting its token, a privileged pod, impersonation, `bind` and `escalate`, mutating admission webhooks, full control of a namespace, and IAM roles. Impersonation gives no credentials, so it does not lead on to the IAM role of a ServiceAccount or to a second impersonation. Only a shortest path for each subject and goal is shown. In a cluster the whole cluster is read, also with `-n`, because a path can lead through any namespace. No path is not proof of safety: see [Limits](#limits).
+
+A privileged pod on a Linux node reads the tokens of all pods there, of whichever namespace. Three steps lead over a node:
+
+- `run-privileged`: whoever can run pods in a namespace can run a privileged one, and choose its node by naming it in the pod. So it gets to every ServiceAccount that a pod in the input runs as, unless Pod Security forbids privileged pods in that namespace (`pod-security.kubernetes.io/enforce` with `baseline` or `restricted`) and the subject cannot change the label. Full control of a namespace can change it. If the labels are not known, the step says `unless Pod Security forbids privileged pods`.
+  Whoever may only add ephemeral containers (`pods/ephemeralcontainers`) gets the same step in a pod that runs already, so not on a node of its choice.
+- `exec-into` a pod that has access to its node already. Pod Security does not stop a command in it (`pods/exec`), but it does stop a change of such a pod, so for that its label counts too.
+- `privileged-pod`: a pod of the subject itself has that access. Somebody who only has a token of the subject does not get this step.
+
+From a pod that runs already the way leads only to pods on the same node. The tool does not look at which node a pod is on, so these steps say `if a pod of the next one is on the same node`. A pod has access to its node if one of its containers
+
+- is privileged and may run as root,
+- mounts the directory of the kubelet's pods, the socket of the container engine, or a directory above them, and may run as root or in the group of root, which is what a container with only `runAsUser` or `runAsNonRoot` gets, or
+- sees the processes of the node, through `hostPID` or a mounted `/proc`, and may run as root. The exception is one that drops all capabilities and does not add `SYS_PTRACE` or `SYS_ADMIN`.
 
 Flags: `-f`, `--iam-dir`, `--to`, `-o table|json|yaml`.
 
@@ -288,7 +327,7 @@ rules:
   resources: [roles, rolebindings, clusterroles, clusterrolebindings]
   verbs: [list]
 - apiGroups: [""]
-  resources: [serviceaccounts, pods]
+  resources: [serviceaccounts, pods, namespaces]
   verbs: [list]
 - apiGroups: [apps]
   resources: [deployments, statefulsets, daemonsets, replicasets]
@@ -301,6 +340,7 @@ rules:
 The integration tests run the tool as a user that has exactly these permissions, against Kubernetes 1.34 and 1.37.
 
 - RBAC objects are always listed in the whole cluster. ServiceAccounts and workloads are listed in the audited namespace only, or everywhere with `-A`. If any of the RBAC objects or the ServiceAccounts cannot be listed, the audit stops with exit code 1.
+- Access to namespaces is optional, and only `paths` and `who-can` ask for it. Without it there is a warning, and the steps that Pod Security could forbid say so.
 - Access to workloads is optional. Without it there is a warning, AG008 is incomplete, and subjects are not recognized by their workloads.
 - Without `-A` and `-n`, the namespace of the kubeconfig context is audited.
 
@@ -354,7 +394,7 @@ Only `StringEquals`, `StringEqualsIgnoreCase` and `StringLike` count for tags, a
 
 The managed policies of AWS are known by their content, as of the date in `pkg/eks/managed_policies.json`, and audited like your own: `AmazonEKSWorkerNodePolicy` gives no finding, `AmazonEKSComputePolicy` gives one because it allows `iam:PassRole`. A policy of your own that is attached by an ARN and is not in the directory is a warning, and so is an AWS policy that is newer than the list or was retired before it.
 
-Roles that a pod gets in further steps, with `sts:AssumeRole`, are audited too, and the finding names the way: `can assume IAM role deployer, through agent`. A step counts when the trust policy of the next role names the role before it, or when it names the account and a policy of the role before it allows `sts:AssumeRole` on the next one. The session tags of Pod Identity stay with the session, so `aws:PrincipalTag/...` conditions as above, in the policy or in the trust policy of the next role, stop it. So does a pinned trust policy of the first role. A role that a pod may assume and that is not in the directory is a warning. AG009 follows the same steps, but nothing of this stops it.
+Roles that a pod gets in further steps, with `sts:AssumeRole`, are audited too, and the finding names the way: `can assume IAM role deployer, through agent`. A step counts when the trust policy of the next role names the role before it, or when it names the account and a policy of the role before it allows `sts:AssumeRole` on the next one. The session tags of Pod Identity stay with the session, so `aws:PrincipalTag/...` conditions as above, in the policy or in the trust policy of the next role, stop it. So does a pinned trust policy of the first role. `aws:RequestTag/...` conditions in the trust policy of the next role, as AWS shows them for a `target_role_arn`, stop only a session that has the tags, because AWS refuses a tag that the session already has. Any other session can choose them. If the files do not tell whether the tags are on, that is a warning. A role that a pod may assume and that is not in the directory is a warning. AG009 follows the same steps, but nothing of this stops it.
 
 For both rules a step also needs `sts:TagSession` in the trust policy of the next role if the pod has its first role from Pod Identity: AWS refuses a session with transitive tags otherwise. That holds for every further step. It does not hold for IRSA, for a role that pods can also get in another way, or when a Pod Identity association has `disable_session_tags`. If such a step leads to a role with power and the files do not tell whether the tags are on, that is a warning: they have no association of the first role, or a plan shows the setting as known only after apply.
 
@@ -450,7 +490,7 @@ jobs:
 
       - name: Audit agent permissions
         id: agentguard
-        uses: alexremn/kubectl-agentguard@v0.3.0
+        uses: alexremn/kubectl-agentguard@v0.5.0
         with:
           paths: |
             manifests
@@ -464,7 +504,7 @@ jobs:
           sarif_file: ${{ steps.agentguard.outputs.sarif-file }}
 ```
 
-Use the latest release in place of `v0.3.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
+Use the latest release in place of `v0.5.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
 
 ### Inputs
 
@@ -476,7 +516,8 @@ Use the latest release in place of `v0.3.0`. Only v0.1.0 has the Action at anoth
 | `fail-on` | `low` | Lowest severity that fails the job. |
 | `all-subjects` | `true` | Audit every subject. `false` uses the keyword heuristic. |
 | `agent-label` | | Label selector of the ServiceAccounts to audit. When set, `all-subjects` is ignored. |
-| `strict` | `false` | Also fail the job, with exit code 1, when the audit has warnings. |
+| `exceptions` | | YAML file with [accepted findings](#exceptions). |
+| `strict` | `false` | Also fail the job, with exit code 1, when the audit has warnings, also about an exception that does not hold. |
 | `sarif-file` | `agentguard.sarif` | Where to write the SARIF. The directory must exist; an existing file is replaced. |
 | `version` | the ref of the Action | Release to install. Set it when you reference the Action by commit SHA or branch. |
 | `binary` | | Path of an existing `kubectl-agentguard`; skips the download. |
@@ -495,7 +536,7 @@ Use the latest release in place of `v0.3.0`. Only v0.1.0 has the Action at anoth
 - On `pull_request`, GitHub runs the workflow file of the pull request, so its author can edit the gate away. Run it from a workflow that the pull request cannot rewrite, such as one that an organization ruleset requires, or make the check required and require a review by the owners of `.github/workflows`.
 - Set `strict: 'true'` if your manifests resolve without warnings. Otherwise a reference to a role that is not in the files passes. Setting `namespace` avoids the warning about objects without one. A ServiceAccount with an IAM role annotation gives a warning unless `iam-dir` is set.
 - Render Helm charts in an earlier step and name the rendered files in `paths`.
-- `paths` and `iam-dir` may not contain `..`, and may not lead out of the workspace through a symbolic link. A link given as the path itself is refused wherever it leads.
+- `paths`, `iam-dir` and `exceptions` may not contain `..`, and may not lead out of the workspace through a symbolic link. A link given as `paths` or `iam-dir` itself is refused wherever it leads.
 - Linux and macOS runners are supported, X64 and ARM64. Windows runners are not.
 - The archive is checked against the `checksums.txt` of the same release. That detects a corrupted or swapped archive, not a compromised release.
 
@@ -521,7 +562,8 @@ General:
 - What cannot be resolved is a warning, and a warning changes the exit code only with `--strict`.
 - The keyword heuristic, the database names of AG006 and the recognition of Kubernetes' own identities in a live `--all-subjects` audit are heuristics on names and labels. They can miss and they can match too much.
 - The blast radius follows escalation paths for one step only; `paths` follows them all the way.
-- `paths` and `who-can` know the steps that [paths](#paths) lists and no others, so what "nor does any rule cover" says above holds for them too. They take a namespace as a whole: a grant limited to one pod or workload counts as access to every ServiceAccount of its namespace, and a grant to change one role or binding as access to any. They do not follow constrained impersonation, which is a warning, `bind` on Roles, `bind` limited to ClusterRoles other than `cluster-admin`, `escalate` with only `create` (a new role could be aggregated into one that the subject has), the way from a privileged pod to its node and the other pods on it, or the way from a pod to the IAM role of its node. They reach the subjects that the input names; of the others only what all ServiceAccounts of a namespace are allowed. An IAM role belongs to the ServiceAccount that has the annotation or the Pod Identity association; one that a role trusts without either is not followed, although its token is enough, and `audit` reports a role on its own if no ServiceAccount is linked to it.
+- `paths` and `who-can` know the steps that [paths](#paths) lists and no others, so what "nor does any rule cover" says above holds for them too. They take a namespace as a whole: a grant limited to one pod or workload counts as access to every ServiceAccount of its namespace (only the way over a node goes by the name of the pod), and a grant to change one role or binding as access to any. They do not follow constrained impersonation, which is a warning, `bind` on Roles, `bind` limited to ClusterRoles other than `cluster-admin`, `escalate` with only `create` (a new role could be aggregated into one that the subject has), or the way from a pod to the IAM role of its node. They reach the subjects that the input names; of the others only what all ServiceAccounts of a namespace are allowed. An IAM role belongs to the ServiceAccount that has the annotation or the Pod Identity association; one that a role trusts without either is not followed, although its token is enough, and `audit` reports a role on its own if no ServiceAccount is linked to it.
+- Of a node, `paths` and `who-can` know only the tokens of the ServiceAccounts and IAM roles of the pods on it. They do not know the Secrets that these pods mount, the identity of the kubelet, or what a control plane node has: there it is cluster-admin. They read the Pod Security labels, but not other admission policies (such as Kyverno, Gatekeeper or ValidatingAdmissionPolicy), the defaults and exemptions in the configuration of the API server, or node types that run no privileged pods, such as EKS Fargate. They miss a pod whose way to the node is a PersistentVolume, an ephemeral container that it already has, or a Windows HostProcess container, and somebody who runs pods with one identity and changes the Pod Security label with another. If a grant names a pod, they find its workload by that name, and miss it when Kubernetes has shortened the name, as it does for a DaemonSet from 58 characters and a Deployment from about 47. A pod that is over counts like one that runs. `audit`, `explain` and `suggest` do not follow a pod to its node at all; `audit` says so in a note.
 - `paths` stops with an error when the result would have more than 100,000 steps and resource names. Name a subject then.
 - A pod that belongs to a controller in the input is folded into it. Labels and Secret names that only the pod has are lost, so a label on such a pod alone does not select its ServiceAccount by the heuristic or by `--agent-label`. `--all-subjects` is not affected.
 - `pods/dynamic` is alpha in Kubernetes 1.38, and envtest had no API server for 1.38 when this was written. AG001 is tested as an RBAC grant, not against the live subresource. The integration tests are set up for Kubernetes 1.34 and 1.37.

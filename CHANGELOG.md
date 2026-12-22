@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## 0.5.0 - 2026-12-22
+
+### Added
+
+- `audit --exceptions` takes a YAML file with findings that are accepted, each with a reason and, if you want, a last day. A finding is left out only as long as its grants stay what was accepted. An exception that has expired, no longer fits or matches nothing is a warning. The Action has the input `exceptions`.
+
+### Fixed
+
+- AG007 and AG009 now report every statement of a role that is reached through another role. Several statements about the same action in one policy were reported as one, so `--baseline` did not see a wider one that was added.
+- A list in an IAM policy whose entry holds a comma or a space is no longer written like a list of several entries, which `--baseline` took for the same policy. Fingerprints change only for findings with such an entry or with the statements above.
+
+## 0.4.0 - 2026-12-22
+
+### Added
+
+- `paths` and `who-can` follow a privileged pod to its node and to the ServiceAccounts and IAM roles of the other pods there. That is open to whoever can run pods in a namespace or add ephemeral containers to those there, unless Pod Security forbids privileged pods and the subject cannot change the label of the namespace, to whoever gets into a pod that has access to its node, and to such a pod itself. They find more paths than before.
+- For this they also ask for `list` on namespaces. It is optional: without it there is a warning, and the steps that Pod Security could forbid say so.
+- `audit` does not follow this step, so its verdicts and exit codes stay as they are. With the table output it says so in a note on stderr.
+
+## 0.3.1 - 2026-12-22
+
+### Fixed
+
+- AG007 reported the target role of a Pod Identity association, or another further role, although its trust policy pins the cluster and the namespace by `aws:RequestTag/...`, as the documentation of EKS shows it. AWS refuses other namespaces there, which a run on a real cluster confirmed. The finding stays when the session has no session tags, because its caller can choose them. If the files do not tell whether the tags are on, it is now a warning.
+
 ## 0.3.0 - 2026-12-22
 
 ### Added
