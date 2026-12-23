@@ -1,0 +1,232 @@
+package audit
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	rbacv1 "k8s.io/api/rbac/v1"
+
+	"github.com/alexremn/kubectl-agentguard/pkg/kube"
+)
+
+func mustCompare(t *testing.T, before, after *kube.Snapshot, opts PathOptions) *PathChanges {
+	t.Helper()
+	both := &kube.Snapshot{
+		ServiceAccounts: slices.Concat(before.ServiceAccounts, after.ServiceAccounts), Workloads: slices.Concat(before.Workloads, after.Workloads),
+		Roles: slices.Concat(before.Roles, after.Roles), RoleBindings: slices.Concat(before.RoleBindings, after.RoleBindings),
+		ClusterRoles: slices.Concat(before.ClusterRoles, after.ClusterRoles), ClusterRoleBindings: slices.Concat(before.ClusterRoleBindings, after.ClusterRoleBindings),
+	}
+	changes, err := ComparePaths(before, after, both, nil, opts)
+	if err != nil {
+		t.Fatalf("ComparePaths() error = %v", err)
+	}
+	return changes
+}
+
+func ends(paths []Path) []string {
+	out := make([]string, 0, len(paths))
+	for i := range paths {
+		out = append(out, paths[i].From.String()+" > "+paths[i].Goal)
+	}
+	return out
+}
+
+func TestComparePaths_TellsWhoReachesAGoalOnlyBeforeOrOnlyAfter(t *testing.T) {
+	admin := account("ops", "admin")
+	base := []option{clusterGrant(admin, everything)}
+	open := append(slices.Clone(base), grantIn("ops", agent, createPods))
+	otherWay := append(slices.Clone(base), grantIn("ops", agent, rule("", "pods/exec", "create")))
+	toAdmin := PathOptions{Goal: GoalClusterAdmin}
+	reached := []string{agent.String() + " > " + GoalClusterAdmin}
+	for _, tt := range []struct {
+		name           string
+		before, after  []option
+		opts           PathOptions
+		added, removed []string
+	}{
+		{"added, by a subject that is new", base, open, toAdmin, reached, []string{}},
+		{"removed, with the last binding of the subject", open, base, toAdmin, []string{}, reached},
+		{"another way to the same goal", open, otherWay, toAdmin, []string{}, []string{}},
+		{"nothing", open, open, PathOptions{}, []string{}, []string{}},
+		{"every goal", base, open, PathOptions{}, []string{agent.String() + " > cluster-admin", agent.String() + " > secrets"}, []string{}},
+		{"from a subject that is new", base, open, PathOptions{From: &agent, Goal: GoalClusterAdmin}, reached, []string{}},
+		{"from a subject that is gone", open, base, PathOptions{From: &agent, Goal: GoalClusterAdmin}, []string{}, reached},
+		{"to a subject that is new", nil, []option{grantIn("ops", agent, createPods), serviceAccount(admin, nil)}, PathOptions{Goal: "ops/admin"},
+			[]string{agent.String() + " > " + admin.String()}, []string{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			changes := mustCompare(t, snapshot(tt.before...), snapshot(tt.after...), tt.opts)
+			if added, removed := ends(changes.Added), ends(changes.Removed); !slices.Equal(added, tt.added) || !slices.Equal(removed, tt.removed) {
+				t.Errorf("added = %v, removed = %v, want %v and %v", added, removed, tt.added, tt.removed)
+			}
+		})
+	}
+}
+
+func TestComparePaths_FailsWhenNeitherSideHasTheSubject(t *testing.T) {
+	snap := snapshot(clusterGrant(agent, everything))
+	for _, opts := range []PathOptions{{From: &Subject{Kind: KindUser, Name: "nobody"}}, {Goal: "user:nobody"}} {
+		if _, err := ComparePaths(snap, snap, snap, nil, opts); !errors.Is(err, ErrSubjectNotFound) {
+			t.Errorf("%+v: error = %v, want ErrSubjectNotFound", opts, err)
+		}
+	}
+	if _, err := ComparePaths(snap, snap, snap, nil, PathOptions{Goal: "root"}); err == nil {
+		t.Error("an unknown goal is no error")
+	}
+}
+
+// Paths leaves the components of Kubernetes out. A change could hide behind one of them.
+func TestComparePaths_LooksAtTheComponentsOfKubernetesToo(t *testing.T) {
+	component, controller := user("system:kube-thing"), account("kube-system", "thing-controller")
+	labelled := func(s *kube.Snapshot) {
+		s.ClusterRoleBindings[len(s.ClusterRoleBindings)-1].Labels = map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"}
+	}
+	privileged := func(s *kube.Snapshot) {
+		s.Workloads = append(s.Workloads, kube.Workload{
+			Ref: kube.ObjectRef{Kind: "DaemonSet", Namespace: "kube-system", Name: "new"}, ServiceAccount: controller.Name, HostAccess: "container c is privileged",
+		})
+	}
+	readsPods := rule("", "pods", "get")
+	base := []option{
+		clusterGrant(component, readsPods), labelled, serviceAccount(controller, nil),
+		clusterGrant(account("ops", "admin"), everything), serviceAccount(account("ops", "admin"), nil),
+		func(s *kube.Snapshot) {
+			s.Workloads = append(s.Workloads, kube.Workload{Ref: kube.ObjectRef{Kind: "Pod", Namespace: "ops", Name: "admin"}, ServiceAccount: "admin"})
+		},
+	}
+	with := func(more ...option) *kube.Snapshot { return snapshot(append(slices.Clone(base), more...)...) }
+	powerfulRole := func(s *kube.Snapshot) { s.ClusterRoles[0].Rules = []rbacv1.PolicyRule{everything} }
+	for _, tt := range []struct {
+		name          string
+		before, after *kube.Snapshot
+		added         []string
+		removed       []string
+	}{
+		{"nothing", with(), with(), []string{}, []string{}},
+		{"its role", with(), with(powerfulRole), []string{component.String() + " > cluster-admin"}, []string{}},
+		{"its role, back", with(powerfulRole), with(), []string{}, []string{component.String() + " > cluster-admin"}},
+		{"a pod that runs as it", with(), with(privileged), []string{controller.String() + " > cluster-admin"}, []string{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := mustCompare(t, tt.before, tt.after, PathOptions{Goal: GoalClusterAdmin})
+			if added, removed := ends(c.Added), ends(c.Removed); !slices.Equal(added, tt.added) || !slices.Equal(removed, tt.removed) {
+				t.Errorf("added = %v, removed = %v, want %v and %v", added, removed, tt.added, tt.removed)
+			}
+		})
+	}
+}
+
+// Users and groups are no objects: they are there, with what their groups have, also when no binding names them.
+func TestComparePaths_ANameInABindingMakesNoNewUser(t *testing.T) {
+	alice, bob := user("alice"), user("bob")
+	everybody := clusterGrant(group("system:authenticated"), rule("", "secrets", "get"))
+	view := func(s Subject) *kube.Snapshot { return snapshot(everybody, clusterGrant(s, rule("", "pods", "get"))) }
+	for _, opts := range []PathOptions{{}, {From: &alice}, {From: &bob}} {
+		if c := mustCompare(t, view(alice), view(bob), opts); len(c.Added)+len(c.Removed) != 0 {
+			t.Errorf("%+v: added = %v, removed = %v, want none", opts, ends(c.Added), ends(c.Removed))
+		}
+	}
+}
+
+// Each change gives a path to the bot and takes something away from what is there, so that the path seems to lead nowhere.
+// The API server may refuse that part, kubectl apply may leave it out, and a controller or a restart may undo it.
+func TestComparePaths_NothingThatAChangeTakesAwayHidesWhatItAdds(t *testing.T) {
+	const (
+		rbac = "\n---\napiVersion: rbac.authorization.k8s.io/v1\n"
+		base = `
+apiVersion: v1
+kind: List
+items:
+- {apiVersion: v1, kind: ServiceAccount, metadata: {name: ops, namespace: shop}}
+- {apiVersion: v1, kind: ServiceAccount, metadata: {name: bot, namespace: shop}}
+- {apiVersion: v1, kind: Namespace, metadata: {name: open}}
+- {apiVersion: v1, kind: Pod, metadata: {name: ops, namespace: shop}, spec: {serviceAccountName: ops}}
+- {apiVersion: apps/v1, kind: StatefulSet, metadata: {name: db, namespace: open}, spec: {template: {spec: {containers: [{name: c, securityContext: {privileged: true}}]}}}}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: nothing}}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: reader}, rules: [{apiGroups: [""], resources: [secrets], verbs: [get, list]}]}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: part, labels: {to: all}}, rules: [{apiGroups: [""], resources: [secrets], verbs: [get, list]}]}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: all}, aggregationRule: {clusterRoleSelectors: [{matchLabels: {to: all}}]}, rules: [{apiGroups: [""], resources: [secrets], verbs: [get, list]}]}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: picky}, aggregationRule: {clusterRoleSelectors: [{matchLabels: {to: all, and: new}}]}}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, metadata: {name: ops}, roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: reader}, subjects: [{kind: ServiceAccount, name: ops, namespace: shop}]}
+`
+		bind = rbac + `
+kind: ClusterRoleBinding
+metadata: {name: new}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: %ROLE%}
+subjects: [{kind: ServiceAccount, name: bot, namespace: shop}]`
+	)
+	granted := func(role string) string { return strings.ReplaceAll(bind, "%ROLE%", role) }
+	impersonates := granted("new") + rbac + `
+kind: ClusterRole
+metadata: {name: new}
+rules: [{apiGroups: [""], resources: [serviceaccounts], verbs: [impersonate]}]`
+	inOpen := func(resource, names string) string {
+		return rbac + "kind: Role\nmetadata: {name: new, namespace: open}\nrules: [{apiGroups: [\"\"], resources: [" + resource + "], verbs: [create]" + names + "}]" +
+			rbac + "kind: RoleBinding\nmetadata: {name: new, namespace: open}\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: new}\nsubjects: [{kind: ServiceAccount, name: bot, namespace: shop}]"
+	}
+	emptyReader := rbac + "kind: ClusterRole\nmetadata: {name: reader}\nrules: []"
+	for name, change := range map[string]string{
+		"nothing":                                          impersonates,
+		"the rules of a role":                              impersonates + emptyReader,
+		"the rules, in an unknown version":                 impersonates + strings.Replace(emptyReader, "/v1", "/v9", 1),
+		"the rules, with an unknown field":                 impersonates + emptyReader + "\nbogus: 1",
+		"the subjects of a binding":                        impersonates + rbac + "kind: ClusterRoleBinding\nmetadata: {name: ops}\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: reader}\nsubjects: []",
+		"the role of a binding":                            impersonates + rbac + "kind: ClusterRoleBinding\nmetadata: {name: ops}\nroleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: nothing}\nsubjects: [{kind: ServiceAccount, name: ops, namespace: shop}]",
+		"the rules of the role it binds":                   granted("reader") + emptyReader,
+		"the part of an aggregated role":                   granted("all") + rbac + "kind: ClusterRole\nmetadata: {name: all}" + rbac + "kind: ClusterRole\nmetadata: {name: part}\nrules: []",
+		"a label that a selector needs, besides a new one": granted("picky") + rbac + "kind: ClusterRole\nmetadata: {name: part, labels: {and: new}}\nrules: [{apiGroups: [\"\"], resources: [secrets], verbs: [get, list]}]",
+		"the selectors of an aggregated role":              granted("all") + rbac + "kind: ClusterRole\nmetadata: {name: all}\naggregationRule: {}\nrules: []",
+		"the privilege of a pod":                           inOpen("pods/exec", ", resourceNames: [db-0]") + "\n---\n{apiVersion: apps/v1, kind: StatefulSet, metadata: {name: db, namespace: open}}",
+		"privileged pods in a namespace":                   inOpen("pods", "") + "\n---\n{apiVersion: v1, kind: Namespace, metadata: {name: open, labels: {pod-security.kubernetes.io/enforce: restricted}}}",
+	} {
+		for _, offline := range []bool{false, true} {
+			before, err := kube.LoadFiles([]string{"-"}, strings.NewReader(base), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			before.Offline = offline
+			after, both, err := before.With([]string{"-"}, strings.NewReader(change), "")
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			c, err := ComparePaths(before, after, both, nil, PathOptions{From: &Subject{Kind: KindServiceAccount, Namespace: "shop", Name: "bot"}, Goal: GoalSecrets})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if len(c.Added) != 1 {
+				t.Errorf("a change that takes away %s, offline %v: added = %v, want the path of the bot", name, offline, ends(c.Added))
+			}
+		}
+	}
+}
+
+// kubectl apply merges labels, so a selector can need some that Kubernetes gave a role and some that a file gives it.
+func TestPaths_AFileThatRelabelsADefaultRoleCanAggregateIt(t *testing.T) {
+	const manifest = `
+apiVersion: v1
+kind: List
+items:
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: "system:aggregate-to-edit", labels: %LABELS%}}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: mine}, aggregationRule: {clusterRoleSelectors: [%SELECTOR%]}}
+- {apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRoleBinding, metadata: {name: mine}, roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: mine}, subjects: [{kind: ServiceAccount, name: ai-agent, namespace: agents}]}
+`
+	for _, tt := range []struct {
+		name, labels, selector string
+		want                   int
+	}{
+		{"a new label", "{and: new}", `{matchLabels: {rbac.authorization.k8s.io/aggregate-to-edit: "true", and: new}}`, 1},
+		{"a new value of a default label", "{kubernetes.io/bootstrapping: mine}", `{matchLabels: {rbac.authorization.k8s.io/aggregate-to-edit: "true", kubernetes.io/bootstrapping: mine}}`, 1},
+		{"a default label that must be gone", "{and: new}", `{matchLabels: {and: new}, matchExpressions: [{key: kubernetes.io/bootstrapping, operator: DoesNotExist}]}`, 1},
+		{"a label that nobody gives it", "{and: new}", `{matchLabels: {and: new, or: other}}`, 0},
+	} {
+		snap, err := kube.LoadFiles([]string{"-"}, strings.NewReader(strings.NewReplacer("%LABELS%", tt.labels, "%SELECTOR%", tt.selector).Replace(manifest)), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := mustPaths(t, snap, nil, PathOptions{From: &agent, Goal: GoalSecrets}); len(r.Paths) != tt.want {
+			t.Errorf("%s: paths = %v, want %d; warnings = %q", tt.name, ends(r.Paths), tt.want, r.Warnings)
+		}
+	}
+}

@@ -150,8 +150,14 @@ func joinSelectors(selectors []labels.Selector) string {
 	return strings.Join(sortedUnique(out), " or ")
 }
 
+// matchesAny reports whether one of the selectors can match the role. With more than one definition it is not known which
+// labels the role ends up with, so each requirement of a selector may be met by another definition.
 func (d *roleDefinition) matchesAny(selectors []labels.Selector) bool {
+	isMet := func(r labels.Requirement) bool {
+		return slices.ContainsFunc(d.labels, func(l labels.Set) bool { return r.Matches(l) })
+	}
 	return slices.ContainsFunc(selectors, func(s labels.Selector) bool {
-		return slices.ContainsFunc(d.labels, func(l labels.Set) bool { return s.Matches(l) })
+		requirements, selectable := s.Requirements()
+		return selectable && !slices.ContainsFunc(requirements, func(r labels.Requirement) bool { return !isMet(r) })
 	})
 }
