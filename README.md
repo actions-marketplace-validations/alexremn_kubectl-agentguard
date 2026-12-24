@@ -16,7 +16,7 @@ What it is not:
 - It does not block or change anything. `suggest` prints a proposal; you decide whether to apply it.
 - It does not find every dangerous permission, and of IAM it knows only what makes an administrator or hands out roles. Access to data, such as S3, Secrets Manager or RDS, is not assessed. Read [Limits](#limits) before you rely on a clean result.
 
-Status: v0.9.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
+Status: v0.10.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
 
 ![audit, explain and suggest on the examples](docs/demo.gif)
 
@@ -211,7 +211,33 @@ aws-admin: reached by 1 of 1 subject
 | `aws-admin` | An IAM role that AG009 reports, its own or one that it can assume. Needs `--iam-dir`. |
 | a subject | Acting as it, written as in [Subjects](#subjects). |
 
-The steps are running a pod as a ServiceAccount, getting into its pods, minting its token, a privileged pod, impersonation, `bind` and `escalate`, mutating admission webhooks, full control of a namespace, and IAM roles. Impersonation gives no credentials, so it does not lead on to the IAM role of a ServiceAccount or to a second impersonation. Only a shortest path for each subject and goal is shown. In a cluster the whole cluster is read, also with `-n`, because a path can lead through any namespace. No path is not proof of safety: see [Limits](#limits).
+The steps are running a pod as a ServiceAccount, getting into its pods, minting its token, a privileged pod, impersonation, `bind` and `escalate`, mutating admission webhooks, full control of a namespace, IAM roles, and on EKS [the way from an IAM role into the cluster](#from-aws-into-the-cluster). Impersonation gives no credentials, so it does not lead on to the IAM role of a ServiceAccount or to a second impersonation. Only a shortest path for each subject and goal is shown. In a cluster the whole cluster is read, also with `-n`, because a path can lead through any namespace. No path is not proof of safety: see [Limits](#limits).
+
+#### From AWS into the cluster
+
+```sh
+kubectl agentguard paths --to cluster-admin -f examples/eks/aws-auth.yaml -f examples/vulnerable-agent.yaml --iam-dir examples/eks
+```
+
+On EKS, an IAM role can have power in the cluster too. A pod with such a role gets it, whatever RBAC says about its ServiceAccount, and so does a CI system or a person in AWS:
+
+```
+  ServiceAccount/agents/cleanup, 2 steps
+    1. iam-role -> IAMRole/cleanup: Pod Identity association with IAM role cleanup
+    2. eks-access -> cluster-admin: group system:masters, through aws-auth
+```
+
+`paths` follows the IAM roles and users that have an access entry or a line in the ConfigMap `aws-auth`, and the roles that can assume those. `iamrole:<name>` and `iamuser:<name>` name one, also after `--to`.
+
+- Access entries and their access policies come from `--iam-dir`: from Terraform (`aws_eks_access_entry`, `aws_eks_access_policy_association`), the JSON of a plan, or the output of `aws eks describe-access-entry` and `aws eks list-associated-access-policies`. For entries that a module makes, give the plan.
+- `aws-auth` comes from the manifests of `-f` and `--with`, or as JSON from `--iam-dir`: `kubectl get configmap aws-auth -n kube-system -o json > iam/aws-auth.json`. It is not read from the cluster, so that the audit needs no permission for ConfigMaps.
+- The permissions of the access policies are those of the EKS user guide, as of the date in `pkg/eks/access_policies.json`. A policy that is not in the list is a warning.
+- If the access entries are for several clusters, name one with `--eks-cluster`. That also leaves out the Pod Identity associations of the others. An entry or association whose cluster is not statically known counts for each.
+- Roles of the same name in several accounts are told apart: the first one goes by its name, the others have their account in front, `iamrole:<account>:<name>`. With `--with`, a role of an account that is new next to such a name is a new one, so a change that lets it in adds a path. If the account of a role is not known, as in Terraform code, it can be any of them.
+- With a username or group such as `{{SessionName}}`, whoever gets the role chooses the name, so the role leads to every user or group in the input that fits, and to `system:masters` if that does. For a role of IAM Identity Center, AWS sets that name, so it holds only for that person.
+- If a role has both an access entry and a line in `aws-auth`, both count.
+
+#### Over a node
 
 A privileged pod on a Linux node reads the tokens of all pods there, of whichever namespace. Three steps lead over a node:
 
@@ -254,10 +280,10 @@ The exit code is 2 if the change adds a path, for a subject or for pods, also wh
 - Kubernetes' own identities, which `paths` else leaves out, are looked at like all others.
 - A symbolic link in a directory of the change is an error, because `kubectl apply` would read it. Warnings, for example about a role that is not in the input, do not change the exit code.
 - With `-f` on files that were written from a cluster, an aggregated ClusterRole keeps the rules that are in the file. Then a change that narrows one of its parts does not show as removed.
-- `--iam-dir` counts for both sides, so a change of IAM policies does not show.
+- `--iam-dir` counts for both sides, so a change of IAM policies or access entries does not show. A change of `aws-auth` does, if its manifest is in `--with`. Against a cluster, everybody in it counts as new, because the one of the cluster is not read.
 - Manifests without a namespace get that of `-n`, and against a cluster else that of the kubeconfig, as with `kubectl apply`.
 
-Flags: `-f`, `--iam-dir`, `--to`, `--with`, `-o table|json|yaml`.
+Flags: `-f`, `--iam-dir`, `--eks-cluster`, `--to`, `--with`, `-o table|json|yaml`.
 
 ### who-can
 
@@ -562,7 +588,7 @@ jobs:
 
       - name: Audit agent permissions
         id: agentguard
-        uses: alexremn/kubectl-agentguard@v0.9.0
+        uses: alexremn/kubectl-agentguard@v0.10.0
         with:
           paths: |
             manifests
@@ -576,7 +602,7 @@ jobs:
           sarif_file: ${{ steps.agentguard.outputs.sarif-file }}
 ```
 
-Use the latest release in place of `v0.9.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
+Use the latest release in place of `v0.10.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
 
 ### Inputs
 
@@ -629,7 +655,8 @@ General:
   - Secrets: creating, changing or deleting them, and reading those named in `resourceNames` (unless it comes with AG002's pod access).
   - Deletion of Pods, Deployments, DaemonSets, Services, ConfigMaps and PersistentVolumes.
   - Workloads that AG008 does not know: ReplicationControllers and pod templates in custom resources.
-- Not read: the content of `aws-auth`, EKS access entries, webhook authorizers, ABAC and the Node authorizer.
+- Not read: webhook authorizers, ABAC and the Node authorizer. `aws-auth` and EKS access entries are followed by `paths` only, not by the other commands.
+- Of the access to an EKS cluster, `paths` does not know whoever created the cluster, who can be its administrator without an entry or a line that shows it, who may change `aws-auth` or the access entries, and `mapAccounts`, which is a warning. Of a plan, it does not say that the groups or the username of an entry are known only after apply. If the access policies have more than 500,000 rules for all principals and namespaces together, `paths` ends with an error. It does not know the `aws-auth` of a live cluster, and says nothing about it.
 - The authenticator decides who is in a group, so it is not visible in RBAC. A user or a group is audited with its own bindings and those of `system:authenticated`. Who is in `system:masters` is unknown.
 - Exec, attach or port-forward in a single namespace without access to Secrets is not a finding. `explain` shows exec and attach as an escalation path.
 - What cannot be resolved is a warning, and a warning changes the exit code only with `--strict`.
