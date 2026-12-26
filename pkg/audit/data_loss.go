@@ -24,7 +24,10 @@ const (
 	execStep         = "exec-into"
 )
 
-const elsewhereWarning = "data-loss looks at the snapshots of the cluster only: backups elsewhere, such as those of Velero, are not known and do not count"
+const (
+	elsewhereWarning = "data-loss looks at the snapshots and the Velero backups of the cluster only: other backups are not known and do not count"
+	storageWarning   = "a Velero backup counts as its objects in the cluster describe it: whether it is still in its storage, who can delete it there from outside the cluster, and whether the storage locks it, is not looked at"
+)
 
 // IsAboutData reports whether a goal needs kube.Snapshot.Volumes.
 func IsAboutData(goal string) bool {
@@ -59,6 +62,9 @@ func (r *resolver) volumeWarnings() []string {
 		warnings = append(warnings, "the input has no PersistentVolumeClaim with a volume")
 	}
 	if r.volumes != nil {
+		if slices.ContainsFunc(r.volumes.Claims, func(c kube.Claim) bool { return len(c.Copies) > 0 }) {
+			warnings = append(warnings, storageWarning)
+		}
 		warnings = append(warnings, r.volumes.Warnings...)
 	}
 	return warnings
@@ -82,6 +88,20 @@ const (
 	theNodesMaybe   = "nodes, maybe"
 )
 
+// What the steps against a Velero backup are about, see velero.go. Each is in the namespace of Velero.
+const (
+	theRequests     = "requests to delete a backup"
+	thePasswords    = "the password of the copies"
+	theNamedPods    = "pods, by their names"
+	theOrders       = "new Backups and Restores"
+	theRecords      = "records of what a backup has"
+	theDeletions    = "ConfigMaps"
+	theStores       = "Secrets"
+	theNamedStores  = "Secrets, by a name"
+	theLocations    = "locations"
+	theNewLocations = "new locations"
+)
+
 func dataKey(what, scope, name string) string { return "data: " + what + " " + scope + "/" + name }
 
 // dataKeys are the keys of the steps to an object with that name.
@@ -95,8 +115,7 @@ func dataKeys(what, namespace, name string) []string {
 const snapshotGroup = "snapshot.storage.k8s.io"
 
 var (
-	snapshotTypes = []string{"volumesnapshots." + snapshotGroup, "volumesnapshotcontents." + snapshotGroup}
-	changeVerbs   = []string{"patch", "update"}
+	changeVerbs = []string{"patch", "update"}
 
 	claimProbes     = []probe{{resource: "persistentvolumeclaims", verbs: deleteVerbs}}
 	namespaceProbes = []probe{{resource: "namespaces", verbs: []string{"delete"}}} // a RoleBinding grants it for the namespace of the binding
@@ -174,6 +193,7 @@ func (r *resolver) addDataSteps(grants []grant, uses *claimUses, certain, others
 			}
 		}
 	}
+	addVeleroSteps(grants, addStep)
 	for what, steps := range map[string][]step{theNodes: certain, theNodesMaybe: others} {
 		for i := range steps {
 			e := steps[i]
@@ -329,9 +349,13 @@ type loss struct {
 	backups []backupWays
 }
 
+// backupWays are the ways to destroy a snapshot or a copy in a Velero backup.
 type backupWays struct {
-	backup *kube.Backup
+	name   string // "the snapshot shop/nightly"
 	ways   *ways
+	isCopy bool
+	// Velero deletes nothing in a location that is read-only. Then it takes a way to each of these two instead.
+	unlock, request *ways
 }
 
 // lossWays returns the ways to the loss of claims. Many of them have the same ones, so each is looked for only once.
@@ -379,7 +403,11 @@ func (l *lossWays) to(c *kube.Claim) *ways {
 		keys = append(keys, dataKey(theNodes, clusterScope, ""), dataKey(theNodesMaybe, clusterScope, ""))
 	}
 	for i := range c.Backups {
-		out.backups = append(out.backups, backupWays{&c.Backups[i], l.search(backupKeys(&c.Backups[i]))})
+		b := &c.Backups[i]
+		out.backups = append(out.backups, backupWays{name: "the snapshot " + b.Namespace + "/" + b.Name, ways: l.search(backupKeys(b))})
+	}
+	for i := range c.Copies {
+		out.backups = append(out.backups, l.toCopy(&c.Copies[i]))
 	}
 	found := *l.search(keys)
 	found.loss = out
@@ -419,15 +447,16 @@ func claimKeys(c *kube.Claim, uses []claimUse) []string {
 }
 
 // backupKeys returns the keys of the steps that destroy a snapshot. One that is kept is lost only to those who can change
-// that. To change or delete the content of the others counts, although it may take more than that.
+// that. To change the content of the others counts, although it may take more than that.
 func backupKeys(b *kube.Backup) []string {
 	keys := append(dataKeys(theContentRules, clusterScope, b.Content), GoalClusterAdmin)
 	if !b.IsKept {
 		keys = append(keys, dataKeys(theSnapshots, b.Namespace, b.Name)...)
 		keys = append(keys, dataKeys(theNamespaces, clusterScope, b.Namespace)...)
-		keys = append(keys, dataKeys(theContents, clusterScope, b.Content)...)
-		for _, name := range snapshotTypes {
-			keys = append(keys, dataKeys(theTypes, clusterScope, name)...)
+		keys = append(keys, dataKeys(theTypes, clusterScope, "volumesnapshots."+snapshotGroup)...)
+		if b.GoesWithContent {
+			keys = append(keys, dataKeys(theContents, clusterScope, b.Content)...)
+			keys = append(keys, dataKeys(theTypes, clusterScope, "volumesnapshotcontents."+snapshotGroup)...)
 		}
 		keys = append(keys, controlOf(b.Namespace), controlOf(clusterScope))
 	}
@@ -440,9 +469,36 @@ func backupKeys(b *kube.Backup) []string {
 // isOnNode reports whether whoever is root on a node reaches the goal from there, without another identity.
 func (l *loss) isOnNode() bool { return l != nil && len(l.uses) > 0 }
 
-// destroysBackups reports whether s can destroy every snapshot that would bring the claim back.
+// destroysBackups reports whether s can destroy every snapshot and every Velero backup that would bring the claim back.
 func (r *resolver) destroysBackups(l *loss, s Subject) bool {
-	return l == nil || !slices.ContainsFunc(l.backups, func(b backupWays) bool { return len(r.follow(b.ways, s, "")) == 0 })
+	return l == nil || !slices.ContainsFunc(l.backups, func(b backupWays) bool { return r.endOf(&b, s) == "" })
+}
+
+// endOf says how s destroys a backup, or "" if it cannot.
+func (r *resolver) endOf(b *backupWays, s Subject) string {
+	text := func(w *ways) string {
+		way := r.follow(w, s, "")
+		if len(way) == 0 {
+			return ""
+		}
+		last := &way[len(way)-1]
+		end := last.Evidence.Summary
+		if len(way) > 1 {
+			end = fmt.Sprintf("in %d steps, as %s: %s", len(way), way[len(way)-2].To, end)
+		}
+		if note := copyNote(last); b.isCopy && note != "" {
+			end += " (" + note + ")"
+		}
+		return end
+	}
+	if end := text(b.ways); end != "" || b.unlock == nil {
+		return end
+	}
+	unlock, request := text(b.unlock), text(b.request)
+	if unlock == "" || request == "" {
+		return ""
+	}
+	return unlock + ", and then " + request
 }
 
 // explainLoss completes the last step of a way of s to the loss of a claim.
@@ -464,13 +520,13 @@ func (r *resolver) explainLoss(l *loss, s Subject, steps []PathStep) []PathStep 
 		}
 		last.Note = joinNotes(last.Note, note)
 	}
-	for _, b := range l.backups {
-		way := r.follow(b.ways, s, "")
-		end := way[len(way)-1].Evidence.Summary
-		if len(way) > 1 {
-			end = fmt.Sprintf("in %d steps, as %s: %s", len(way), way[len(way)-2].To, end)
+	const named = 3 // a backup each night is thirty of them
+	for i := range l.backups {
+		if i == named {
+			last.Note = joinNotes(last.Note, fmt.Sprintf("and %d more backups in the same way or another", len(l.backups)-named))
+			break
 		}
-		last.Note = joinNotes(last.Note, fmt.Sprintf("it can destroy the snapshot %s/%s too: %s", b.backup.Namespace, b.backup.Name, end))
+		last.Note = joinNotes(last.Note, fmt.Sprintf("it can destroy %s too: %s", l.backups[i].name, r.endOf(&l.backups[i], s)))
 	}
 	return steps
 }

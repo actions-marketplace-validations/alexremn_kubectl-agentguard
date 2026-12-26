@@ -3,6 +3,7 @@ package kube
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -11,7 +12,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -121,7 +121,7 @@ func contentFor(name, handle string, edit func(spec, status, metadata map[string
 	metadata := map[string]any{"name": name}
 	spec := map[string]any{
 		"driver": "csi", "deletionPolicy": "Delete", "source": map[string]any{"volumeHandle": handle},
-		"volumeSnapshotRef": map[string]any{"namespace": "shop", "name": "of-" + name},
+		"volumeSnapshotRef": map[string]any{"namespace": "shop", "name": "of-" + name, "uid": "1"},
 	}
 	status := map[string]any{"readyToUse": true}
 	if edit != nil {
@@ -133,8 +133,7 @@ func contentFor(name, handle string, edit func(spec, status, metadata map[string
 }
 
 func snapshotClient(contents ...runtime.Object) *dynamicfake.FakeDynamicClient {
-	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{snapshotContents: "VolumeSnapshotContentList"}, contents...)
+	return veleroClient(contents...) // a cluster is asked about Velero as well
 }
 
 func volumeCluster() *fake.Clientset {
@@ -171,8 +170,85 @@ func TestLoadLive_CountsOnlyASnapshotThatBringsTheDataBack(t *testing.T) {
 		t.Errorf("claims = %q, want %q", got, want)
 	}
 	for _, action := range slices.Concat(client.Actions(), snapshots.Actions()) {
-		if action.GetVerb() != "list" {
+		isGroups := action.GetVerb() == "get" && action.GetResource().Resource == "group" // which API groups the cluster has
+		if action.GetVerb() != "list" && !isGroups {
 			t.Errorf("sent %s %s", action.GetVerb(), action.GetResource())
+		}
+	}
+}
+
+// The snapshot controller deletes a stored snapshot with its content only if no VolumeSnapshot is bound to that, or if it is
+// being deleted.
+func TestLoadLive_WhetherASnapshotGoesWithItsContent(t *testing.T) {
+	const beingDeleted = "snapshot.storage.kubernetes.io/volumesnapshot-being-deleted"
+	bound := contentFor("bound", "h-one", nil)
+	marked := contentFor("marked", "h-one", func(_, _, metadata map[string]any) { metadata["annotations"] = map[string]any{beingDeleted: "yes"} })
+	unbound := contentFor("unbound", "h-one", func(spec, _, _ map[string]any) {
+		spec["volumeSnapshotRef"] = map[string]any{"namespace": "shop", "name": "s"}
+	})
+	before, err := LoadLive(context.Background(), volumeCluster(), LiveOptions{Volumes: snapshotClient(bound, marked, unbound)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goes := func(s *Snapshot) map[string]bool {
+		out := map[string]bool{}
+		for _, b := range s.Volumes.Claims[0].Backups {
+			out[b.Content] = b.GoesWithContent
+		}
+		return out
+	}
+	if got, want := goes(before), map[string]bool{"bound": false, "marked": true, "unbound": true}; !maps.Equal(got, want) {
+		t.Errorf("goes with its content: %v, want %v", got, want)
+	}
+	change := "{apiVersion: snapshot.storage.k8s.io/v1, kind: VolumeSnapshotContent, metadata: {name: bound, annotations: {%s: x}}}"
+	for annotation, want := range map[string]bool{"note": false, beingDeleted: true} {
+		after, both, err := before.With([]string{"-"}, strings.NewReader(fmt.Sprintf(change, annotation)), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []*Snapshot{after, both} {
+			if got := goes(s); got["bound"] != want || !got["marked"] {
+				t.Errorf("a change that sets %s: %v", annotation, got)
+			}
+		}
+	}
+}
+
+// What a change says about the VolumeSnapshot of a content is no proof: only the controller binds them.
+func TestWith_AChangeCannotSayThatAContentIsHeld(t *testing.T) {
+	const alias = "{metadata: {name: alias}, spec: {driver: csi, deletionPolicy: Delete, source: {snapshotHandle: s-one}, volumeSnapshotRef: {namespace: evil, name: s, uid: x}}}"
+	for name, tt := range map[string]struct {
+		change string
+		want   []string // the other objects for the stored snapshot
+	}{
+		"another content":           {alias, []string{"evil/s in alias, goes with it: true"}},
+		"the same snapshot":         {"{metadata: {name: good}, spec: {volumeSnapshotRef: {namespace: shop, name: of-good}}}", nil},
+		"nothing about it":          {"{metadata: {name: good}, spec: {deletionPolicy: Delete}}", nil},
+		"no longer bound":           {`{metadata: {name: good}, spec: {volumeSnapshotRef: {uid: ""}}}`, []string{"shop/of-good in good, goes with it: true"}},
+		"a snapshot of another one": {"{metadata: {name: good}, spec: {volumeSnapshotRef: {namespace: evil, name: s}}}", []string{"evil/s in good, goes with it: true"}},
+	} {
+		good := contentFor("good", "h-one", func(_, status, _ map[string]any) { status["snapshotHandle"] = "s-one" })
+		before, err := LoadLive(context.Background(), volumeCluster(), LiveOptions{Volumes: snapshotClient(good)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		change := "{apiVersion: snapshot.storage.k8s.io/v1, kind: VolumeSnapshotContent, " + tt.change[1:]
+		after, both, err := before.With([]string{"-"}, strings.NewReader(change), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []*Snapshot{after, both} {
+			backups := s.Volumes.Claims[0].Backups
+			if len(backups) != 1 || backups[0].GoesWithContent || backups[0].Name != "of-good" {
+				t.Fatalf("%s: backups = %+v", name, backups)
+			}
+			var got []string
+			for _, b := range backups[0].Aliases {
+				got = append(got, fmt.Sprintf("%s/%s in %s, goes with it: %t", b.Namespace, b.Name, b.Content, b.GoesWithContent))
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("%s: others = %q, want %q", name, got, tt.want)
+			}
 		}
 	}
 }

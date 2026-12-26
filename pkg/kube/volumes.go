@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,6 +41,7 @@ type Claim struct {
 	Volumes         []string                             // the names of its PersistentVolume, if it is known, and of the others for the same disk
 	Reclaim         corev1.PersistentVolumeReclaimPolicy // "" when not known
 	Backups         []Backup
+	Copies          []Copy      // the newest first
 	SameDisk        [][2]string // the namespaces and names of the other claims on the same disk
 
 	disks []stored // of its volumes, if they are CSI volumes
@@ -50,6 +52,7 @@ type Backup struct {
 	Namespace, Name string   // of the VolumeSnapshot
 	Content         string   // the VolumeSnapshotContent
 	IsKept          bool     // the stored snapshot stays when these objects are deleted
+	GoesWithContent bool     // else it takes more than to delete the content: the controller waits for the VolumeSnapshot to go
 	Aliases         []Backup // the other objects for the same stored snapshot
 
 	stored stored
@@ -79,21 +82,30 @@ var snapshotContents = schema.GroupVersionResource{Group: "snapshot.storage.k8s.
 
 // volumeCollector has the objects that Volumes are made of.
 type volumeCollector struct {
-	claims   []corev1.PersistentVolumeClaim
-	made     []corev1.PersistentVolumeClaim // those that a StatefulSet in a file would have
-	others   []corev1.PersistentVolumeClaim // those of a change
-	isBound  map[[2]string]bool             // the claims that had a volume before the change: they keep it
-	volumes  []corev1.PersistentVolume
-	classes  []storagev1.StorageClass
-	contents []snapshotContent
-	warnings []string
-	isFull   bool // there are maxMadeClaims in made
+	claims      []corev1.PersistentVolumeClaim
+	made        []corev1.PersistentVolumeClaim // those that a StatefulSet in a file would have
+	others      []corev1.PersistentVolumeClaim // those of a change
+	isBound     map[[2]string]bool             // the claims that had a volume before the change: they keep it
+	volumes     []corev1.PersistentVolume
+	classes     []storagev1.StorageClass
+	contents    []snapshotContent
+	velero      []veleroObject
+	moreSecrets map[[2]string][]string // those that a change gives to a BackupStorageLocation, besides its own
+	// veleroNamespace is the namespace whose backups count, and now the time that says which of them have expired.
+	veleroNamespace string
+	now             time.Time
+	warnings        []string
+	isFull          bool // there are maxMadeClaims in made
 }
+
+// beingDeleted is the annotation of a content whose VolumeSnapshot is being deleted, or was.
+const beingDeleted = "snapshot.storage.kubernetes.io/volumesnapshot-being-deleted"
 
 type snapshotContent struct {
 	Metadata struct {
-		Name              string  `json:"name"`
-		DeletionTimestamp *string `json:"deletionTimestamp"`
+		Name              string            `json:"name"`
+		DeletionTimestamp *string           `json:"deletionTimestamp"`
+		Annotations       map[string]string `json:"annotations"`
 	} `json:"metadata"`
 	Spec struct {
 		DeletionPolicy string `json:"deletionPolicy"`
@@ -103,8 +115,9 @@ type snapshotContent struct {
 			SnapshotHandle string `json:"snapshotHandle"` // of one that is there already
 		} `json:"source"`
 		VolumeSnapshotRef struct {
-			Namespace string `json:"namespace"`
-			Name      string `json:"name"`
+			Namespace string  `json:"namespace"`
+			Name      string  `json:"name"`
+			UID       *string `json:"uid"` // only if they are bound
 		} `json:"volumeSnapshotRef"`
 	} `json:"spec"`
 	Status struct {
@@ -143,7 +156,10 @@ func (l *loader) addVolumeManifest(gk schema.GroupKind, raw []byte, source Sourc
 			l.data.contents = append(l.data.contents, content)
 		}
 	default:
-		return false
+		if gk.Group != veleroGroup {
+			return false
+		}
+		err = l.addVeleroManifest(gk.Kind, raw)
 	}
 	if err != nil {
 		l.data.warnings = append(l.data.warnings, fmt.Sprintf("%s:%d: a %s that cannot be read is left out: %v", source.File, source.Line, gk.Kind, err))
@@ -193,14 +209,14 @@ func volumeListings(client kubernetes.Interface) []listing {
 	}
 }
 
-// listVolumes reads the claims, volumes and snapshots of a cluster. Without the snapshots, more counts as lost.
-func (c *collector) listVolumes(ctx context.Context, client kubernetes.Interface, snapshots dynamic.Interface) error {
-	for _, l := range volumeListings(client) {
+// listVolumes reads the claims, volumes, snapshots and Velero backups of a cluster. Without the last two, more counts as lost.
+func (c *collector) listVolumes(ctx context.Context, core kubernetes.Interface, client dynamic.Interface) error {
+	for _, l := range volumeListings(core) {
 		if err := c.list(ctx, l); err != nil {
 			return fmt.Errorf("cannot list %s (the question about data loss needs \"list\" on it): %w", l.resource, err)
 		}
 	}
-	err := c.list(ctx, listing{snapshotContents.Resource, page(snapshots.Resource(snapshotContents).List)})
+	err := c.list(ctx, listing{snapshotContents.Resource, page(client.Resource(snapshotContents).List)})
 	switch {
 	case apierrors.IsNotFound(err): // the cluster has no snapshots
 	case apierrors.IsForbidden(err):
@@ -208,7 +224,7 @@ func (c *collector) listVolumes(ctx context.Context, client kubernetes.Interface
 	case err != nil:
 		return fmt.Errorf("cannot list volumesnapshotcontents: %w", err)
 	}
-	return nil
+	return c.listVelero(ctx, core, client)
 }
 
 func (c *collector) addSnapshotContent(o *unstructured.Unstructured) {
@@ -222,6 +238,9 @@ func (c *collector) addSnapshotContent(o *unstructured.Unstructured) {
 
 // resolve makes the Volumes once everything is read.
 func (d *volumeCollector) resolve(isOffline bool) *Volumes {
+	if d.now.IsZero() { // once: a backup must not expire between the cluster and the same cluster with a change
+		d.now = time.Now()
+	}
 	out := &Volumes{Warnings: slices.Clone(d.warnings), data: *d, isOffline: isOffline}
 	byName, byClaim := map[string][]*corev1.PersistentVolume{}, map[[2]string][]*corev1.PersistentVolume{}
 	for i := range d.volumes {
@@ -233,8 +252,9 @@ func (d *volumeCollector) resolve(isOffline bool) *Volumes {
 		}
 	}
 	backups := d.backups(isOffline)
+	copies, warnings := d.copies(isOffline, d.now)
 	add := func(to *[]Claim, c *corev1.PersistentVolumeClaim) {
-		claim, volumes := Claim{Namespace: c.Namespace, Name: c.Name}, byName[c.Spec.VolumeName]
+		claim, volumes := Claim{Namespace: c.Namespace, Name: c.Name, Copies: copies[string(c.UID)]}, byName[c.Spec.VolumeName]
 		if c.Spec.VolumeName != "" {
 			claim.Volumes = []string{c.Spec.VolumeName}
 		} else {
@@ -286,6 +306,7 @@ func (d *volumeCollector) resolve(isOffline bool) *Volumes {
 	}
 	out.Claims, out.Others = mergeClaims(out.Claims), mergeClaims(out.Others)
 	out.findSharedDisks()
+	out.Warnings = append(out.Warnings, warnings...)
 	return out
 }
 
@@ -365,9 +386,11 @@ func (d *volumeCollector) backups(isOffline bool) map[stored][]Backup {
 		return nil
 	}
 	backupOf := func(c *snapshotContent) Backup {
+		_, isMarked := c.Metadata.Annotations[beingDeleted]
 		return Backup{
 			Namespace: c.Spec.VolumeSnapshotRef.Namespace, Name: c.Spec.VolumeSnapshotRef.Name, Content: c.Metadata.Name, IsKept: c.Spec.DeletionPolicy == "Retain",
-			stored: stored{c.Spec.Driver, cmp.Or(c.Status.SnapshotHandle, c.Spec.Source.SnapshotHandle)},
+			GoesWithContent: isMarked || c.Spec.VolumeSnapshotRef.UID == nil || *c.Spec.VolumeSnapshotRef.UID == "",
+			stored:          stored{c.Spec.Driver, cmp.Or(c.Status.SnapshotHandle, c.Spec.Source.SnapshotHandle)},
 		}
 	}
 	same := map[stored][]Backup{}
@@ -385,7 +408,7 @@ func (d *volumeCollector) backups(isOffline bool) map[stored][]Backup {
 				continue // it is among the aliases
 			}
 			for _, other := range same[b.stored] {
-				if other.Content != b.Content {
+				if other.Content != b.Content || other.Namespace != b.Namespace || other.Name != b.Name || other.GoesWithContent != b.GoesWithContent {
 					b.Aliases = append(b.Aliases, other)
 				}
 			}
@@ -448,6 +471,9 @@ func (v *Volumes) with(change *volumeCollector, isBoth bool) (*Volumes, error) {
 	}
 	d := v.data
 	d.warnings, d.others = slices.Concat(v.data.warnings, change.warnings, v.aliasWarnings(change)), slices.Concat(change.claims, change.made)
+	var warnings []string
+	d.velero, d.moreSecrets, warnings = v.data.withVelero(change.velero)
+	d.warnings = append(d.warnings, warnings...)
 	for i := range change.volumes {
 		if ref := change.volumes[i].Spec.ClaimRef; ref != nil { // it can be a claim that nothing here has, such as one of many replicas
 			d.others = append(d.others, corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: cmp.Or(ref.Namespace, corev1.NamespaceDefault), Name: ref.Name}})
@@ -497,14 +523,28 @@ func (v *Volumes) with(change *volumeCollector, isBoth bool) (*Volumes, error) {
 		i, isKnown := at[name]
 		if !isKnown {
 			n.Status.ReadyToUse, n.Status.SnapshotHandle = false, ""
+			n.Spec.VolumeSnapshotRef.UID = nil // only the controller binds them
 			at[name], isSeen[name] = len(d.contents), true
 			d.contents = append(d.contents, n)
 			continue
+		}
+		if _, isMarked := n.Metadata.Annotations[beingDeleted]; isMarked {
+			d.contents[i].Metadata.Annotations = n.Metadata.Annotations
 		}
 		if o := &d.contents[i]; n.Spec.DeletionPolicy != "" && (o.Spec.DeletionPolicy == "Retain" || !isBoth && !isSeen[name]) {
 			o.Spec.DeletionPolicy = n.Spec.DeletionPolicy
 		}
 		isSeen[name] = true
+	}
+	for j := range change.contents { // one that gets another VolumeSnapshot counts with both
+		again, ref := d.contents[at[change.contents[j].Metadata.Name]], change.contents[j].Spec.VolumeSnapshotRef
+		old := again.Spec.VolumeSnapshotRef
+		ref.Namespace, ref.Name = cmp.Or(ref.Namespace, old.Namespace), cmp.Or(ref.Name, old.Name)
+		if ref.Namespace != old.Namespace || ref.Name != old.Name || ref.UID != nil && old.UID != nil && *ref.UID != *old.UID {
+			ref.UID = nil
+			again.Spec.VolumeSnapshotRef, again.Status.ReadyToUse = ref, false
+			d.contents = append(d.contents, again)
+		}
 	}
 	out := d.resolve(v.isOffline)
 	if err := out.checkSharing(change); err != nil {

@@ -16,7 +16,7 @@ What it is not:
 - It does not block or change anything. `suggest` prints a proposal; you decide whether to apply it.
 - It does not find every dangerous permission, and of IAM it knows only what makes an administrator or hands out roles. Access to data, such as S3, Secrets Manager or RDS, is not assessed. Read [Limits](#limits) before you rely on a clean result.
 
-Status: v0.13.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
+Status: v0.15.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
 
 ![audit, explain and suggest on the examples](docs/demo.gif)
 
@@ -213,7 +213,7 @@ aws-admin: reached by 1 of 1 subject
 | `pvc:<namespace>/<name>` | The same for one claim. |
 | a subject | Acting as it, written as in [Subjects](#subjects). |
 
-The steps are running a pod as a ServiceAccount, getting into its pods, minting its token, a privileged pod, impersonation, `bind` and `escalate`, mutating admission webhooks, full control of a namespace, IAM roles, and on EKS [the way from an IAM role into the cluster](#from-aws-into-the-cluster). Impersonation gives no credentials, so it does not lead on to the IAM role of a ServiceAccount or to a second impersonation. Without `--to`, the goals are the first three. Only a shortest path for each subject and goal is shown. In a cluster the whole cluster is read, also with `-n`, because a path can lead through any namespace. No path is not proof of safety: see [Limits](#limits).
+The steps are running a pod as a ServiceAccount, getting into its pods, minting its token, a privileged pod, impersonation, `bind` and `escalate`, mutating admission webhooks, full control of a namespace, [the hooks of Velero](#through-velero), IAM roles, and on EKS [the way from an IAM role into the cluster](#from-aws-into-the-cluster). Impersonation gives no credentials, so it does not lead on to the IAM role of a ServiceAccount or to a second impersonation. Without `--to`, the goals are the first three. Only a shortest path for each subject and goal is shown. In a cluster the whole cluster is read, also with `-n`, because a path can lead through any namespace. No path is not proof of safety: see [Limits](#limits).
 
 #### From AWS into the cluster
 
@@ -242,6 +242,22 @@ On EKS, an IAM role can have power in the cluster too. A pod with such a role ge
   - `edit-aws-auth`: with `update` or `patch` on ConfigMaps in `kube-system`, or `delete` and `create`, one can write oneself into `aws-auth`. So can whoever controls that namespace. `create` alone does not count, because a cluster that reads `aws-auth` has one. The tool does not know whether the cluster still reads it, and the step says so. It is only there if the input shows a cluster of EKS: by `aws-auth`, an access entry, a Pod Identity association, a ServiceAccount with an IAM role, or the ServiceAccount `kube-system/aws-node`.
   - `grant-access`: an IAM role with a policy that AG009 looks for can make an access entry for itself, or become an administrator who can. Such a role is listed only if a pod or one of the roles above gets it, and in the second case also when no pod could, so that `audit` does not report it. `iam-policy` is its step to `aws-admin`.
 - If a role has both an access entry and a line in `aws-auth`, both count.
+
+#### Through Velero
+
+A [Velero](https://velero.io) Backup can name commands that Velero runs in pods, its hooks. A Schedule makes Backups, and a Restore starts pods with the containers that it names. Velero does this with its own permissions, not with those of whoever wrote the object, and its installer makes it `cluster-admin`. So whoever may `create`, `patch` or `update` Backups, Schedules or Restores in the namespace of Velero gets the step `velero-hook`:
+
+```
+  ServiceAccount/agents/backup-agent, 2 steps
+    1. velero-hook -> ServiceAccount/velero/velero: create on backups (API group velero.io) in namespace velero, through [...]
+    2. full-control -> cluster-admin: * on * (API group *) cluster-wide, through [...]
+```
+
+- The step leads to the ServiceAccount of Velero if that one may create `pods/exec`, or pods for a Restore. If it may not do so in its own namespace, a hook gets only into the pods of others, not to all that Velero may do. The note of the step says so.
+- The server of Velero is known by its command, `velero server`, which the installer and the Helm chart give it. A container without a command counts if its image is named `velero` and its first argument is `server`. If somebody may write these objects in a namespace where the input has no such workload, there is a warning, because then it is not known what the hooks reach. For whoever may write them in every namespace, there is one only if no such workload is known at all, and a rule for all resources of all API groups gives none.
+- Commands in the annotations of a pod are not followed: whoever may change the pod gets into that one anyway. Nor is it looked at whether a namespace is left out of backups by its label.
+
+To let somebody make backups without this, let them ask for one in another way than by writing a Backup, or check the hooks with an admission policy.
 
 #### Over a node
 
@@ -291,12 +307,25 @@ The last step is one of these. The steps before it are those of the other goals.
 
 If another claim or PersistentVolume is for the same disk, all of this through that one counts as well, and the step names it.
 
-A snapshot saves the data, but only from those who cannot destroy it too. So a subject is listed if it can also destroy every snapshot of the claim, over any number of steps, and the last step says how. A snapshot goes with its VolumeSnapshot, the namespace of that, or the type VolumeSnapshot in the cluster, unless its content has the deletion policy `Retain`. Whoever may change or create VolumeSnapshotContents counts as able to destroy it in any case.
+A snapshot saves the data, but only from those who cannot destroy it too. So a subject is listed if it can also destroy every snapshot of the claim, over any number of steps, and the last step says how. A snapshot goes with its VolumeSnapshot, the namespace of that, or the type VolumeSnapshot in the cluster, unless its content has the deletion policy `Retain`. Deleting only the VolumeSnapshotContent, or that type, destroys nothing while a VolumeSnapshot holds it, so it counts only if none is bound to it or if that one is being deleted. Whoever may change or create VolumeSnapshotContents counts as able to destroy it in any case.
+
+A copy in a [Velero](https://velero.io) backup saves the data in the same way. It counts for a claim only if the cluster has a completed PodVolumeBackup or DataUpload of that very claim, by its UID, in a backup that is finished, has not expired, and whose location is available. So a volume that a backup left out is not taken for saved, and neither is a claim that was made again under the same name. The step names the backup and its day, because what was written since then is lost anyway, and at most three backups: the newest ones. Only the backups in the namespace of Velero count: `velero`, or the one that `--velero-namespace` names. Anybody with a namespace of their own can write such objects there, so backups elsewhere give a warning and do not count. Whoever can do one of these in the namespace of Velero counts as able to destroy the copy:
+
+- Make Velero delete it: `create`, `patch` or `update` on DeleteBackupRequests, or on ConfigMaps, from which the data mover of Velero takes the copies to delete. Velero refuses these while the location is `ReadOnly`. Then they count only together with the right to change that BackupStorageLocation or to create one.
+- Get at its storage: read the Secret that the location names, or one that a pod in that namespace uses, or any Secret there if no such pod is known, where `patch` counts as reading because the answer has the Secret; run a pod there, or a command in one, also with a grant for pods by their names.
+- Make Velero act for it: `create`, `patch` or `update` on Backups, Restores or Schedules. Their hooks name commands and pods that Velero runs, also in its own pod. A Schedule makes Backups, one that is changed to be new can run again, and a Backup says in its own status when Velero deletes it.
+- Take the password: `patch`, `update` or `delete` on the Secret `velero-repo-credentials`, which the copies are encrypted with, or `delete` on the namespace, which takes the Secret with it. That loses them unless it is the password that Velero starts with or somebody has it.
+- Change what the cluster says about it: `create`, `patch` or `update` on PodVolumeBackups or DataUploads, or `delete` on PodVolumeBackups or on their CustomResourceDefinition. With another label a copy belongs to another backup, and a restore leaves out a volume whose PodVolumeBackup is gone.
+- Control the namespace or the cluster.
+
+Deleting only the Backup destroys nothing, because Velero reads it from the storage again. Against Velero 1.19 these were tried: a new DeleteBackupRequest and a changed one, the expiry of a Backup, a new ConfigMap, a new Backup with hooks, and another label on a PodVolumeBackup. The others count by what the code and the documentation of Velero say.
 
 - Only snapshots that the cluster reports as ready count, and only if they are of the present volume. Those in the files of `-f` do not, because their status says nothing about a cluster. How old a snapshot is does not matter here.
-- **Backups outside the cluster's snapshots are not looked at**, such as those of Velero or of the database itself. A warning says so.
+- Of Velero, only copies that a backup has of the claim itself count. A backup that only has snapshots of volumes, of CSI or of a cloud without the data mover, does not: the cluster does not say which volumes they are of. A warning names such backups. Nor does a backup in the files of `-f`, or one whose location Velero does not get to.
+- The tool reads what Velero has recorded. Whether a copy is still in the storage, and whether a restore would work, is not known. Whoever can write the objects of Velero in its namespace, or give it another location to read backups from, can make it look as if a copy is there. A location with an `s3Url` can store in the cluster itself, where whoever can delete the claim of that storage has the backups too: this is not looked at, and a warning names the location. Access to a node counts through the ServiceAccount of the pods of Velero there, not through the credentials that these pods have mounted. Who can get at that storage from outside the cluster, such as with IAM, is not looked at, nor whether the storage locks its objects. A warning says so.
+- **Other backups are not looked at**, such as those of the database itself. A warning says so.
 - In files, the reclaim policy comes from the PersistentVolume or the StorageClass. If neither is there, the step says that it is not known. A StatefulSet has the claims of its replicas, up to 100 for each template and 10,000 in all; a warning says when there are more.
-- With `--with`, the claims are those from before the change, because a new one has no data yet. A change of the reclaim policy of a PersistentVolume counts, and so does one of the deletion policy of a VolumeSnapshotContent. A snapshot that only the change has does not. A new PersistentVolume or VolumeSnapshotContent for a disk or a stored snapshot that is there already gives a warning, because to apply it can be enough to lose the data. If more than 100 volumes or claims are for the same disk, only that many are looked at, with a warning; a change that adds to them is an error.
+- With `--with`, the claims are those from before the change, because a new one has no data yet. A change of the reclaim policy of a PersistentVolume counts, and so does one of the deletion policy of a VolumeSnapshotContent, or of its VolumeSnapshot. A snapshot that only the change has does not. Of Velero, a BackupStorageLocation that the change no longer calls read-only counts as open, and a Secret that it names counts besides the old one. What else an object of Velero in a change does to the backups is not looked at, so each one gives a warning, also a ConfigMap for its data mover and the Secret `velero-repo-credentials`. A new PersistentVolume or VolumeSnapshotContent for a disk or a stored snapshot that is there already gives a warning, because to apply it can be enough to lose the data. If more than 100 volumes or claims are for the same disk, only that many are looked at, with a warning; a change that adds to them is an error.
 - With `--with`, a workload that can write to a claim only since the change is in `added for pods` as `mount-volume`, also without a token and also if it is meant to be there: whoever wrote its manifest decides what it does to the data. It is not there if its pods reached the goal before, or if there is a snapshot that they cannot destroy.
 - Against a cluster this needs `list` on three more resources, see [Live](#live). They are only read for these goals.
 
@@ -333,7 +362,7 @@ The exit code is 2 if the change adds a path, for a subject or for pods, also wh
 - A way over a change of `aws-auth` (`edit-aws-auth`) that was there does not hide a new one that needs no `aws-auth`: the cluster may no longer read it.
 - Manifests without a namespace get that of `-n`, and against a cluster else that of the kubeconfig, as with `kubectl apply`.
 
-Flags: `-f`, `--iam-dir`, `--eks-cluster`, `--to`, `--with`, `-o table|json|yaml`.
+Flags: `-f`, `--iam-dir`, `--eks-cluster`, `--to`, `--with`, `--velero-namespace`, `-o table|json|yaml`.
 
 ### who-can
 
@@ -445,7 +474,7 @@ rules:
   verbs: [list]
 ```
 
-For `paths --to data-loss` and `--to pvc:...` it also needs these. Without the last one there is a warning, and no snapshot counts:
+For `paths --to data-loss` and `--to pvc:...` it also needs these. Without the second rule there is a warning, and no snapshot counts. Without the third there is a warning, and no Velero backup counts. A cluster without Velero needs no such rule and gives no such warning: the tool first asks which API groups the cluster has, which everybody may.
 
 ```yaml
 - apiGroups: [""]
@@ -453,6 +482,9 @@ For `paths --to data-loss` and `--to pvc:...` it also needs these. Without the l
   verbs: [list]
 - apiGroups: [snapshot.storage.k8s.io]
   resources: [volumesnapshotcontents]
+  verbs: [list]
+- apiGroups: [velero.io]
+  resources: [backups, backupstoragelocations, podvolumebackups, datauploads]
   verbs: [list]
 ```
 
@@ -649,7 +681,7 @@ jobs:
 
       - name: Audit agent permissions
         id: agentguard
-        uses: alexremn/kubectl-agentguard@v0.13.0
+        uses: alexremn/kubectl-agentguard@v0.15.0
         with:
           paths: |
             manifests
@@ -663,7 +695,7 @@ jobs:
           sarif_file: ${{ steps.agentguard.outputs.sarif-file }}
 ```
 
-Use the latest release in place of `v0.13.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
+Use the latest release in place of `v0.15.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
 
 ### Inputs
 
@@ -712,7 +744,8 @@ General:
 - **Creating pods is a finding only when it gains more power** (AG010). Whoever can create pods or Jobs, or create or change Deployments and other workloads, can run as any ServiceAccount of the namespace and mount any Secret there. AG010 flags the first only for ServiceAccounts that have findings the subject lacks, and does not flag the Secrets at all, because nearly every subject that creates pods could mount them. `explain` shows every such grant as the escalation path `run-as`. AG010 reaches only the ServiceAccounts the audit knows of: those that the manifests define or that bindings, workloads or Pod Identity associations name, and in a live audit without `-A` only those of the namespace. A binding to a ServiceAccount that no longer exists still counts. It does not read admission policies that restrict `serviceAccountName`, so it can fire where admission would refuse the pod.
 - Nor does any rule cover the following. The list is not exhaustive: a permission that is missing here is not thereby safe. A [rule of your own](#your-own-rules) can report the ones that matter to you.
   - Ways to more permissions: writing Roles and bindings without `bind` or `escalate` (Kubernetes limits it to what the subject already holds), `pods/proxy`, `sign` on signers (it takes the key of the CA too), writing ConfigMaps (in EKS clusters that use it, `aws-auth` maps IAM roles to groups such as `system:masters`; [`paths`](#from-aws-into-the-cluster) follows that, `audit` does not report it), creating PersistentVolumes (a `hostPath` volume reaches the files of a node), changing namespaces (their labels steer Pod Security admission), creating nodes and changing `nodes/status`, and APIServices.
-  - Custom resources whose controller acts with more permissions than the subject, such as Argo CD Applications, Argo Workflows, Flux Kustomizations, Tekton PipelineRuns, Crossplane resources and ExternalSecrets.
+  - Custom resources whose controller acts with more permissions than the subject, such as Argo CD Applications, Velero Backups (`paths` and `who-can` [follow those](#through-velero)), Argo Workflows, Flux Kustomizations, Tekton PipelineRuns, Crossplane resources and ExternalSecrets.
+  - DownloadRequests of Velero. Whoever may create and read one in the namespace of Velero can download a backup, with the Secrets in it.
   - Secrets: creating, changing or deleting them, and reading those named in `resourceNames` (unless it comes with AG002's pod access).
   - Deletion of Pods, Deployments, DaemonSets, Services, ConfigMaps and PersistentVolumes.
   - Workloads that AG008 does not know: ReplicationControllers and pod templates in custom resources.
