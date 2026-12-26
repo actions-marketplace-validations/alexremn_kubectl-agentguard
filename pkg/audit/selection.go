@@ -62,7 +62,7 @@ func (r *resolver) skippedByName(opts Options, selected []Subject) int {
 	}
 	n := 0
 	for _, s := range r.inNamespace(opts.Namespace) {
-		if _, found := slices.BinarySearchFunc(selected, s, compareSubjects); !found && !r.isBootstrapIdentity(s) {
+		if _, found := slices.BinarySearchFunc(selected, s, compareSubjects); !found && !r.isBuiltIn(s) {
 			n++
 		}
 	}
@@ -72,7 +72,7 @@ func (r *resolver) skippedByName(opts Options, selected []Subject) int {
 func (r *resolver) isWanted(s Subject, opts Options) bool {
 	switch {
 	case opts.AllSubjects:
-		return !r.isBootstrapIdentity(s)
+		return !r.isBuiltIn(s)
 	case opts.AgentSelector != nil:
 		return r.matchesSelector(s, opts.AgentSelector)
 	default:
@@ -108,6 +108,9 @@ func isBroadIdentity(s Subject) bool {
 		return false
 	}
 }
+
+// isBuiltIn recognizes the identities that the cluster itself made, as long as they hold only what it gave them.
+func (r *resolver) isBuiltIn(s Subject) bool { return r.isBootstrapIdentity(s) || r.isEKSIdentity(s) }
 
 // isBootstrapIdentity recognizes the identities of Kubernetes' own components, as long as they hold only what
 // Kubernetes gave them. Offline there are none: the label that marks their bindings is part of the files under audit.

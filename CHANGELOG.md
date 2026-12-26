@@ -6,6 +6,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Against a cluster, `paths` and `who-can` no longer lead over a pod or Job that has finished. Its token is no longer on the node, and no command runs in it. Such false ways were there since 0.4.0. With `paths --with`, a new Job for the same ServiceAccount can therefore add a path.
+
+## 0.12.0 - 2026-12-25
+
+### Changed
+
+- Against a cluster, `paths`, `who-can` and `audit --all-subjects` leave out the users and groups that EKS makes for itself, such as `eks:node-manager` and `eks:addon-manager`, as they do with those of Kubernetes. One that has another binding, or a binding to another role, than EKS gives it is shown. So is a way over such an identity, and `paths user:eks:node-manager` shows where it gets. Nothing changes for the files of `-f` and for `paths --with`.
+- An entry of `--exceptions` for one of these identities now matches no finding in `audit -A --all-subjects` against a cluster. That is a warning, so `--strict` fails until the entry is removed.
+
+## 0.11.2 - 2026-12-25
+
+### Fixed
+
 - A trust policy that names a role by its ID (`AROA...`) is followed, if the JSON of the Terraform state or of `aws iam` has the ID of that role. AWS shows the ID for a while after the role was made, and Terraform keeps it in its state. Before, AG007, AG009 and `paths` missed such a way.
 
 ## 0.11.1 - 2026-12-25

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/alexremn/kubectl-agentguard/pkg/kube"
@@ -174,6 +175,89 @@ func TestAudit_AllSubjectsSkipsOnlyTheBootstrapIdentitiesOfKubernetes(t *testing
 				t.Errorf("skipped = %v, want %v", got, tt.skip)
 			}
 		})
+	}
+}
+
+// The bindings are those of a cluster of EKS 1.37. EKS puts no label on them.
+func TestTheIdentitiesOfEKSAreLeftOutAsLongAsTheyHaveOnlyWhatEKSGaveThem(t *testing.T) {
+	addons, nodes, watcher, vpc := user("eks:addon-manager"), user("eks:node-manager"), user("eks:nodewatcher"), user("eks:vpc-resource-controller")
+	telemetry, operations := user("eks:telemetry-server"), group("eks:service-operations")
+	named := func(kind, name string) rbacv1.RoleRef { return rbacv1.RoleRef{Kind: kind, Name: name} }
+	ofNodes := clusterBinding("eks:node-manager", "eks:node-manager", nodes)
+	tests := []struct {
+		name  string
+		opts  []option
+		check Subject
+		skip  bool
+	}{
+		{"a user", []option{ofNodes, bindingIn("kube-system", "eks:node-manager", named("Role", "eks:node-manager"), nodes)}, nodes, true},
+		{"a user with a role of Kubernetes", []option{clusterBinding("eks:telemetry-server:system:auth-delegator", "system:auth-delegator", telemetry)}, telemetry, true},
+		{"a group", []option{clusterBinding("eks:service-operations", "eks:service-operations", operations)}, operations, true},
+		{"the administrator for add-ons", []option{clusterBinding("eks:addon-cluster-admin", "cluster-admin", addons), clusterBinding("eks:addon-manager", "eks:addon-manager", addons)}, addons, true},
+		{"bindings of other names", []option{
+			clusterBinding("vpc-resource-controller-rolebinding", "vpc-resource-controller-role", vpc),
+			bindingIn("kube-system", "eks-vpc-resource-controller-rolebinding", named("Role", "eks-vpc-resource-controller-role"), vpc),
+		}, vpc, true},
+
+		{"one more binding", []option{ofNodes, clusterBinding("mine", "power", nodes)}, nodes, false},
+		{"the name of its binding in another namespace", []option{ofNodes, bindingIn("shop", "eks:node-manager", named("Role", "eks:node-manager"), nodes)}, nodes, false},
+		{"its name for a binding that EKS does not make", []option{
+			clusterBinding("eks:nodewatcher", "eks:nodewatcher", watcher), bindingIn("kube-system", "eks:nodewatcher", named("ClusterRole", "power"), watcher),
+		}, watcher, false},
+		{"its binding to another role", []option{clusterBinding("eks:node-manager", "power", nodes)}, nodes, false},
+		{"its binding to a role of the cluster in place of one of the namespace", []option{ofNodes, bindingIn("kube-system", "eks:node-manager", named("ClusterRole", "eks:node-manager"), nodes)}, nodes, false},
+		{"its binding to cluster-admin", []option{clusterBinding("eks:node-manager", "cluster-admin", nodes)}, nodes, false},
+		{"the binding of another one", []option{clusterBinding("eks:addon-cluster-admin", "cluster-admin", nodes)}, nodes, false},
+		{"a group that EKS does not make", []option{clusterBinding("eks:developers", "power", group("eks:developers"))}, group("eks:developers"), false},
+		{"a group with the name of a user of EKS", []option{clusterBinding("eks:node-manager", "eks:node-manager", group("eks:node-manager"))}, group("eks:node-manager"), false},
+		{"a ServiceAccount", []option{clusterBinding("eks:tagging-controller", "power", account("kube-system", "tagging-controller"))}, account("kube-system", "tagging-controller"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			build := func(isOffline bool) *kube.Snapshot {
+				snap := snapshot(tt.opts...)
+				for _, role := range []string{"cluster-admin", "power", "eks:node-manager", "eks:nodewatcher", "system:auth-delegator", "eks:service-operations", "eks:addon-manager", "vpc-resource-controller-role"} {
+					clusterRole(role, fullWildcard)(snap)
+				}
+				snap.Offline = isOffline
+				return snap
+			}
+			isAudited := func(snap *kube.Snapshot) bool {
+				return slices.Contains(audited(mustAudit(t, snap, Options{AllSubjects: true})), tt.check.String())
+			}
+			hasPath := func(snap *kube.Snapshot) bool {
+				report := mustPaths(t, snap, nil, PathOptions{Goal: GoalClusterAdmin})
+				return slices.ContainsFunc(report.Paths, func(p Path) bool { return p.From == tt.check })
+			}
+			if live := build(false); isAudited(live) == tt.skip || hasPath(live) == tt.skip {
+				t.Errorf("live: audited = %v, has a path = %v, want left out = %v", isAudited(live), hasPath(live), tt.skip)
+			}
+			if files := build(true); !isAudited(files) || !hasPath(files) {
+				t.Error("left out offline, where anybody can write the names")
+			}
+		})
+	}
+}
+
+func TestPaths_AnIdentityOfEKSIsStillAStepAndCanBeNamed(t *testing.T) {
+	addons, helper := user("eks:addon-manager"), account("shop", "helper")
+	snap := snapshot(
+		clusterRole("cluster-admin", fullWildcard), clusterBinding("eks:addon-cluster-admin", "cluster-admin", addons),
+		clusterGrant(helper, rule("", "users", "impersonate", addons.Name)),
+	)
+	snap.Offline = false
+	report := mustPaths(t, snap, nil, PathOptions{Goal: GoalClusterAdmin})
+	if len(report.Paths) != 1 || report.Paths[0].From != helper || len(report.Paths[0].Steps) != 2 || report.Skipped != 1 {
+		t.Errorf("paths = %+v, skipped = %d, want one over the identity of EKS and that left out", report.Paths, report.Skipped)
+	}
+	if who := mustPaths(t, snap, nil, PathOptions{Access: access(t, "get", "secrets", "", "")}); len(who.Paths) != 1 || who.Paths[0].From != helper || who.Skipped != 1 {
+		t.Errorf("who can: paths = %+v, skipped = %d, want the same", who.Paths, who.Skipped)
+	}
+	if r := mustAudit(t, snap, Options{}); r.SkippedByName != 1 {
+		t.Errorf("skipped by name = %d, want only %s", r.SkippedByName, helper)
+	}
+	if named := mustPaths(t, snap, nil, PathOptions{From: &addons, Goal: GoalClusterAdmin}); len(named.Paths) != 1 {
+		t.Errorf("paths of the named identity = %+v, want one", named.Paths)
 	}
 }
 

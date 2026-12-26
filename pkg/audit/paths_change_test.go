@@ -118,6 +118,92 @@ func TestComparePaths_LooksAtTheComponentsOfKubernetesToo(t *testing.T) {
 	}
 }
 
+func TestComparePaths_LooksAtTheIdentitiesOfEKSToo(t *testing.T) {
+	nodes := user("eks:node-manager")
+	with := func(rules ...rbacv1.PolicyRule) *kube.Snapshot {
+		return snapshot(clusterRole("eks:node-manager", rules...), clusterBinding("eks:node-manager", "eks:node-manager", nodes))
+	}
+	c := mustCompare(t, with(getPods), with(everything), PathOptions{Goal: GoalClusterAdmin})
+	if got, want := ends(c.Added), []string{nodes.String() + " > cluster-admin"}; !slices.Equal(got, want) {
+		t.Errorf("added = %v, want %v", got, want)
+	}
+}
+
+// A repository can have the Job that the cluster has run already. To apply it again changes nothing.
+func TestComparePaths_AFinishedJob(t *testing.T) {
+	installer, other := account("ops", "installer"), account("ops", "other")
+	job := func(name string, runsAs Subject) option { return workload("Job", name, runsAs, nil, nil) }
+	with := func(more ...option) *kube.Snapshot {
+		return snapshot(slices.Concat([]option{clusterGrant(installer, everything), clusterGrant(other, everything), grantIn("agents", agent, createPods), podSecurity(false, "agents", "ops")}, more)...)
+	}
+	viaPod := []string{agent.String() + " > cluster-admin"}
+	done, again := with(job("install", installer), finished), job("install", installer)
+	for _, tt := range []struct {
+		name        string
+		after, both *kube.Snapshot
+		added       []string
+	}{
+		{"nothing", done, done, nil},
+		{"the same Job", with(again), with(job("install", installer), finished, again), nil},
+		{"another Job", with(job("install", installer), finished, job("next", installer)), with(job("install", installer), finished, job("next", installer)), viaPod},
+		{"one of that name as somebody else", with(job("install", other)), with(job("install", installer), finished, job("install", other)), viaPod},
+	} {
+		c, err := ComparePaths(done, tt.after, tt.both, nil, PathOptions{Goal: GoalClusterAdmin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ends(c.Added); !slices.Equal(got, tt.added) || len(c.Removed) > 0 || len(tt.added) == 0 && len(c.AddedForPods) > 0 {
+			t.Errorf("%s: added = %v, removed = %v, for pods = %v, want %v and none", tt.name, got, ends(c.Removed), c.AddedForPods, tt.added)
+		}
+		if !done.Workloads[0].Finished {
+			t.Errorf("%s: the snapshot was changed", tt.name)
+		}
+	}
+}
+
+// The finished Job in the change must not hide what else it adds, whether the Job runs again or not.
+func TestComparePaths_AFinishedJobHidesNothing(t *testing.T) {
+	installer := account("ops", "installer")
+	job, pod := workload("Job", "install", installer, nil, nil), workload("Deployment", "ops", installer, nil, nil)
+	done := func(s *kube.Snapshot) { job(s); finished(s) }
+	base := []option{clusterGrant(installer, everything), serviceAccount(agent, nil), podSecurity(false, "agents", "ops")}
+	with := func(more ...option) *kube.Snapshot { return snapshot(slices.Concat(base, more)...) }
+	creates := grantIn("agents", agent, createPods)
+	for _, tt := range []struct {
+		name                string
+		before, after, both *kube.Snapshot
+	}{
+		{"a pod that runs as the same account", with(creates, done), with(creates, job, pod), with(creates, done, job, pod)},
+		{"somebody who may run pods, if the Job runs again", with(done), with(job, creates), with(done, job, creates)},
+	} {
+		for _, goal := range []string{GoalClusterAdmin, "ops/installer"} {
+			c, err := ComparePaths(tt.before, tt.after, tt.both, nil, PathOptions{Goal: goal})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(c.Added) != 1 || c.Added[0].From != agent || c.Added[0].Steps[0].Kind != "run-privileged" || len(c.Removed) > 0 {
+				t.Errorf("%s, to %s: added = %v, removed = %v, want one of %s", tt.name, goal, ends(c.Added), ends(c.Removed), agent)
+			}
+		}
+	}
+}
+
+// The change starts a pod that a privileged one would get to, if that one still ran.
+func TestComparePaths_AFinishedPodGetsNothingNew(t *testing.T) {
+	admin, tool := account("ops", "admin"), account("infra", "tool")
+	base := []option{clusterGrant(admin, everything), hostPod("tool", tool), finished}
+	before, after := snapshot(base...), snapshot(append(slices.Clone(base), workload("Deployment", "ops", admin, nil, nil))...)
+	c := mustCompare(t, before, after, PathOptions{Goal: GoalClusterAdmin})
+	for _, p := range c.AddedForPods {
+		if p.Workload.Name == "tool" {
+			t.Errorf("added for %s: %+v", p.Workload, p.Steps)
+		}
+	}
+	if len(c.Added) != 0 {
+		t.Errorf("added = %v, want none", ends(c.Added))
+	}
+}
+
 // Users and groups are no objects: they are there, with what their groups have, also when no binding names them.
 func TestComparePaths_ANameInABindingMakesNoNewUser(t *testing.T) {
 	alice, bob := user("alice"), user("bob")
