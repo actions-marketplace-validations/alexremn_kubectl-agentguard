@@ -49,11 +49,14 @@ type Workload struct {
 	// The controller of a StatefulSet deletes its claims when somebody deletes it, or when it has fewer replicas.
 	DeletesClaims, DeletesClaimsWhenScaled bool
 
-	IsVelero bool // it is the server of Velero, which runs the hooks of its Backups and Restores
-	IsArgoCD bool // it is the application controller of Argo CD, which deploys its Applications
+	IsVelero       bool // it is the server of Velero, which runs the hooks of its Backups and Restores
+	IsArgoCD       bool // it is the application controller of Argo CD, which deploys its Applications
+	IsArgoCDServer bool // it is the API server of Argo CD, whose installer lets it create Argo Workflows
 
 	Flux      []FluxController // the controllers of Flux in it
 	Workflows []WorkflowRunner // the controllers of Argo Workflows and Tekton in it
+
+	CertManagers []CertManager // the controllers of cert-manager in it
 
 	HostAccess string // why its pods can read the files of their node, and so the tokens of the pods there; "" when nothing says so
 }

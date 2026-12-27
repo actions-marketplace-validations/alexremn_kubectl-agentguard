@@ -30,9 +30,11 @@ func newWorkload(obj metav1.Object) Workload {
 		SecretNames:    secretNames(&template.Spec),
 		HostAccess:     hostAccess(&template.Spec),
 		IsVelero:       slices.ContainsFunc(template.Spec.Containers, isVeleroServer),
-		IsArgoCD:       slices.ContainsFunc(template.Spec.Containers, isArgoCDController),
+		IsArgoCD:       runsCommand(template.Spec.Containers, "argocd-application-controller"),
+		IsArgoCDServer: runsCommand(template.Spec.Containers, "argocd-server"),
 		Flux:           fluxControllers(template.Spec.Containers),
 		Workflows:      workflowRunners(template.Spec.Containers, obj.GetNamespace()),
+		CertManagers:   certManagers(template.Spec.Containers, obj.GetNamespace()),
 	}
 	var claimTemplates []corev1.PersistentVolumeClaim
 	if set, ok := obj.(*appsv1.StatefulSet); ok {
@@ -69,10 +71,12 @@ func firstArgument(words []string) string {
 	return ""
 }
 
-// isArgoCDController goes by the command that the installer, the Helm chart and the operator of Argo CD start the application
-// controller with, also behind another one that starts it. As any other argument it is mostly a name.
-func isArgoCDController(c corev1.Container) bool {
-	return indexOfCommand(strings.Fields(strings.Join(slices.Concat(c.Command, c.Args), " ")), "argocd-application-controller") >= 0
+// runsCommand finds a part of Argo CD by the command that the installer, the Helm chart and the operator start it with, also
+// behind another one that starts it. As any other argument it is mostly a name.
+func runsCommand(containers []corev1.Container, name string) bool {
+	return slices.ContainsFunc(containers, func(c corev1.Container) bool {
+		return indexOfCommand(strings.Fields(strings.Join(slices.Concat(c.Command, c.Args), " ")), name) >= 0
+	})
 }
 
 // podTemplate returns the kind of a workload and the pods it runs. Live objects carry no kind of their own.
@@ -208,7 +212,8 @@ type identity struct {
 // of its template's (pod-template-hash), so comparing them would stop real children from collapsing, and both
 // fields only feed subject selection and the scoping of secrets. ProjectsToken cannot be compared either, as the API
 // server adds a token volume to live pods: the kept workload takes it over from what it stands for. So it does with the
-// HostAccess, the claims, the IsVelero, the IsArgoCD, the Flux and the Workflows of pods, which an admission webhook can add, or a rollout has not taken away yet. An old ReplicaSet may have no pods, so its own does not count.
+// HostAccess, the claims, the IsVelero, the IsArgoCD, the Flux, the Workflows and the CertManagers of pods, which an admission webhook can add, or a rollout has not taken away yet. An old ReplicaSet may have no pods, so its own does not count.
+// IsArgoCDServer is not taken over: without it there is only one more warning.
 // A Job with a pod that still runs has not finished, whatever its status says.
 func collapse(workloads []ownedWorkload) (kept []Workload, dropped []ObjectRef) {
 	loaded := make(map[identity]bool, len(workloads))
@@ -241,7 +246,7 @@ func collapse(workloads []ownedWorkload) (kept []Workload, dropped []ObjectRef) 
 	}
 	projectsToken, hostAccess, isRunning := map[identity]bool{}, map[identity]string{}, map[identity]bool{} // by root
 	isVelero, isArgoCD := map[identity]bool{}, map[identity]bool{}
-	flux, workflows := map[identity][]FluxController{}, map[identity][]WorkflowRunner{}
+	flux, workflows, issuing := map[identity][]FluxController{}, map[identity][]WorkflowRunner{}, map[identity][]CertManager{}
 	claims := map[identity]map[string]Mount{}
 	for i := range workloads {
 		if root, isDropped := rootOf[workloads[i].ownerIdentity()]; isDropped {
@@ -254,6 +259,7 @@ func collapse(workloads []ownedWorkload) (kept []Workload, dropped []ObjectRef) 
 				if !workloads[i].Finished {
 					flux[root] = append(flux[root], workloads[i].Flux...)
 					workflows[root] = append(workflows[root], workloads[i].Workflows...)
+					issuing[root] = append(issuing[root], workloads[i].CertManagers...)
 				}
 				if !workloads[i].Finished && len(workloads[i].Claims) > 0 {
 					if claims[root] == nil {
@@ -280,6 +286,7 @@ func collapse(workloads []ownedWorkload) (kept []Workload, dropped []ObjectRef) 
 			w.IsArgoCD = w.IsArgoCD || isArgoCD[w.identity()]
 			w.addFlux(flux[w.identity()])
 			w.addWorkflows(workflows[w.identity()])
+			w.addCertManagers(issuing[w.identity()])
 			if ofPods := claims[w.identity()]; ofPods != nil {
 				w.addClaims(ofPods)
 			}
