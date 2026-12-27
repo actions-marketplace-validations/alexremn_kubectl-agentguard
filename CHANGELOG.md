@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `paths` and `who-can` follow the objects from which Argo Workflows and Tekton start pods. Whoever may `create` Workflows, CronWorkflows, TaskRuns or PipelineRuns, or `patch` or `update` the first two, gets the step `run-workflow` to the ServiceAccounts of the namespace if a running controller takes the objects from there, as whoever may create pods there already did with `run-as`. A controller that is limited to one namespace counts only there. `paths --to data-loss` and `--with` follow the step too.
+
+### Changed
+
+- `paths` and `who-can` have a new warning if somebody may write these objects where the input has no running controller for them. A rule for everything in `tekton.dev` counts for it, one for everything in `argoproj.io` does not, because Argo CD has that API group too.
+
+## 0.17.0 - 2026-12-27
+
+### Added
+
+- `paths` and `who-can` follow the HelmReleases and Kustomizations of Flux. Whoever may `create`, `patch` or `update` them in a namespace that Flux watches, which is every one by default, or controls such a namespace, gets the step `flux-apply` to the ServiceAccount of the controller, which is `cluster-admin` in a default installation. If Flux is locked down with `--default-service-account`, the step leads to the ServiceAccounts of the namespace of the object instead. The installer of Flux adds these permissions to the roles `edit` and `admin`, so on a cluster with a default installation everybody who has one of them is listed. `paths --to data-loss` and `--with` follow the step too.
+
+### Changed
+
+- `paths` and `who-can` have a new warning if somebody may write these objects, by a rule that names them or their API group, and the input has no running controller of Flux for them.
+
+### Fixed
+
+- The entries for 0.14.0, 0.15.0 and 0.16.0 said that `--strict` can fail on their new warnings. It cannot: only `audit` has that option, and these warnings are in `paths` and `who-can`.
+
+## 0.16.0 - 2026-12-27
+
+### Added
+
+- `paths` and `who-can` follow the Applications of Argo CD. Whoever may `create`, `patch` or `update` Applications or ApplicationSets in the namespace of a running application controller gets the step `argocd-app` to the ServiceAccount of that controller, which may do everything in a default installation. A project (AppProject) can forbid it. The tool does not read projects, so the note of the step says so. `paths --to data-loss` and `--with` follow it too, so they can list more than before.
+
+### Changed
+
+- `paths` and `who-can` have a new warning if somebody may write these objects, by a rule that names them or their API group, and the input has no running controller of Argo CD, or only one in another namespace.
+
 ## 0.15.0 - 2026-12-26
 
 ### Added
@@ -10,7 +44,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
-- There is a new warning if somebody may write these objects in a namespace where the input has no running Velero server, so `--strict` can fail where it did not before.
+- `paths` and `who-can` have a new warning if somebody may write these objects in a namespace where the input has no running Velero server.
 
 ## 0.14.0 - 2026-12-26
 
@@ -20,7 +54,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
-- Against a cluster, `paths --to data-loss` and `--to pvc:...` also need `list` on backups, backupstoragelocations, podvolumebackups and datauploads of `velero.io`. Without it there is a new warning in a cluster that has Velero, so `--strict` fails there until the ClusterRole has the rule from the README. A cluster without Velero needs no new rule and gives no new warning.
+- Against a cluster, `paths --to data-loss` and `--to pvc:...` also need `list` on backups, backupstoragelocations, podvolumebackups and datauploads of `velero.io`. Without it there is a new warning in a cluster that has Velero, until the ClusterRole has the rule from the README. A cluster without Velero needs no new rule and gives no new warning.
 - The warning about backups that are not looked at has another text, as it no longer names Velero.
 
 ## 0.13.1 - 2026-12-26

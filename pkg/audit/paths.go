@@ -292,11 +292,14 @@ func (r *resolver) newReach(access *Access, uses *claimUses) *reach {
 		}
 	}
 	servers, hookWriters := r.veleroServers(), map[string][]Subject{}
+	argoCDs, appWriters := r.argoCDs(), applicationWriters{}
+	flux, ofFlux := r.fluxControllers(), unknownWriters{}
+	workflowScopes, ofWorkflows := r.workflowScopes(), unknownWriters{}
 	for _, s := range r.subjects {
 		grants := r.grants(s)
 		addStep := func(proto step, keys ...string) {
 			kind := proto.kind
-			actsOnly := kind == impersonateStep && keys[0] != GoalClusterAdmin
+			actsOnly := proto.actsOnly || kind == impersonateStep && keys[0] != GoalClusterAdmin
 			var e *step
 			put := func(key string) {
 				// The search takes the first step that it can use. Those that lead to the same place in the same way are never used.
@@ -319,11 +322,15 @@ func (r *resolver) newReach(access *Access, uses *claimUses) *reach {
 			}
 		}
 		var overAWSAuth []step
+		var control *step // the first one is enough: they all lead to the same controllers
 		add := func(kind string, h *hit, keys ...string) {
 			addStep(step{kind: kind, hit: *h}, keys...)
 			// Whoever controls the namespace of aws-auth, or all of them one at a time, can change it.
 			if slices.Contains(keys, controlOf(systemNamespace)) || slices.Contains(keys, controlOf(clusterScope)) {
 				overAWSAuth = append(overAWSAuth, step{kind: kind, hit: *h, note: awsAuthNote})
+			}
+			if control == nil && controlsNamespace(keys) {
+				control = &step{kind: kind, hit: *h}
 			}
 		}
 		each := func(hits []hit, visit func(h *hit, scope string)) {
@@ -346,15 +353,14 @@ func (r *resolver) newReach(access *Access, uses *claimUses) *reach {
 			}
 		})
 		each(runPodHits(grants), func(h *hit, scope string) {
-			add("run-as", h, accountsOf(scope))
-			// The pod can mount what the namespace has.
-			if scope == clusterScope || scope == systemNamespace {
-				add("run-as", h, GoalSecrets)
-			}
-			if access != nil && access.isMountedIn(scope) {
-				add("run-as", h, theAccess)
-			}
+			add("run-as", h, newPodKeys(scope, access)...)
 		})
+		// The search takes the first of several steps. A new workflow needs nothing else, but one to change has to be there.
+		madePods, changedPods, unknownWorkflows := workflowSteps(workflowScopes, grants)
+		ofWorkflows.add(s, unknownWorkflows)
+		for i := range madePods {
+			addStep(madePods[i].step, madePods[i].keys(access)...)
+		}
 		each(scan(grants, intoPodProbes), func(h *hit, scope string) { add("exec-into", h, accountsOf(scope)) })
 		each(scan(grants, tokenProbes), func(h *hit, scope string) {
 			add("mint-token", h, accountKeys(scope, grants[h.grant].rule.ResourceNames)...)
@@ -373,6 +379,21 @@ func (r *resolver) newReach(access *Access, uses *claimUses) *reach {
 		}
 		for _, scope := range addHookSteps(servers, grants, addStep) {
 			hookWriters[scope] = append(hookWriters[scope], s)
+		}
+		appWriters.add(s, addApplicationSteps(argoCDs, grants, addStep))
+		ofFlux.add(s, addFluxSteps(flux, grants, addStep))
+		if control != nil {
+			addFluxControlSteps(flux, *control, addStep)
+		}
+		for i := range changedPods {
+			addStep(changedPods[i].step, changedPods[i].keys(access)...)
+		}
+		if uses != nil {
+			for _, pods := range [][]workflowPods{madePods, changedPods} {
+				for i := range pods {
+					addStep(pods[i].step, pods[i].claimKeys()...)
+				}
+			}
 		}
 		each(scan(grants, mutatingWebhookProbes), func(h *hit, _ string) { add("admission-control", h, fullControl(clusterScope)...) })
 		if violations := sortViolations(r.admin[s]); s.Kind == KindServiceAccount && len(violations) > 0 {
@@ -395,6 +416,9 @@ func (r *resolver) newReach(access *Access, uses *claimUses) *reach {
 		}
 	}
 	g.warnings = append(g.warnings, unknownServerWarnings(hookWriters)...)
+	g.warnings = append(g.warnings, appWriters.warnings(len(argoCDs) > 0)...)
+	g.warnings = append(g.warnings, ofFlux.warnings(" of Flux, but the input has no running controller of Flux for them: what they deploy is not known")...)
+	g.warnings = append(g.warnings, ofWorkflows.warnings(" where the input has no running controller for them: which pods they start is not known")...)
 	return g
 }
 
