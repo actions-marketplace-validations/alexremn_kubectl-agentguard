@@ -16,7 +16,7 @@ What it is not:
 - It does not block or change anything. `suggest` prints a proposal; you decide whether to apply it.
 - It does not find every dangerous permission, and of IAM it knows only what makes an administrator or hands out roles. Access to data, such as S3, Secrets Manager or RDS, is not assessed. Read [Limits](#limits) before you rely on a clean result.
 
-Status: v0.20.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
+Status: v0.21.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
 
 ![audit, explain and suggest on the examples](docs/demo.gif)
 
@@ -269,12 +269,14 @@ To let somebody make backups without this, let them ask for one in another way t
     2. full-control -> cluster-admin: * on * (API group *) cluster-wide, through [...]
 ```
 
-- The project (AppProject) of an Application can limit what it deploys, from where and to where. The tool does not read projects, so it shows the step also where all of them are locked down, and the note of the step says so. In the namespace of Argo CD an Application can choose any project, and the one named `default` allows everything until somebody changes it.
+- The project (AppProject) of an Application can limit what it deploys and where to. In the namespace of Argo CD an Application can choose any project, so one that allows everything is enough, and the one named `default` does so until somebody changes it. The step leads to the ServiceAccount of the controller if a project allows the namespace of Argo CD, or a kind without a namespace that can give power over the cluster, such as a ClusterRoleBinding. If the projects allow only other namespaces, it leads to what somebody gets who may start pods there, and to full control of the namespace if they allow Roles or RoleBindings too. That includes the way [over a node](#over-a-node), unless Pod Security forbids privileged pods there. A pattern such as `team-*` also stands for a namespace that is not there yet, if the project allows Namespaces, because a new one has no label. If they allow nothing in this cluster that gives more permissions, there is no step.
+- The projects count as open where they are not known: without the permission to list them, which gives a warning, and if the input has none named `default`, because Argo CD makes that one itself. So does whatever in a project the tool cannot tell for sure, such as a cluster that is given only by a name or a pattern with braces. A project in a file that does not name its namespace counts for every Argo CD, and with thousands of projects and namespaces, which would take too long to compare, there is a warning and they count as open. For whoever may write the projects too they are no limit. The notes of the step say what it depends on.
 - If the controller may not start pods in its own namespace, an Application does not get all of its permissions. The step leads to its ServiceAccount also then, and the note of the step says so.
 - The controller is known by its command, `argocd-application-controller`, which the installer, the Helm chart and the operator give it. If somebody may write these objects and no such workload is in the input, there is a warning. That is so too where Argo CD runs outside the cluster. An ApplicationSet needs a controller of its own, and whether that one runs is not looked at.
-- Argo CD can take Applications from other namespaces. Its settings and its projects say from which, and the tool does not read them. For those who may write Applications in a namespace without the controller there is one warning, which names all of these namespaces.
-- Neither warning is given for a rule that allows all resources without naming the API group `argoproj.io`. So the administrator of a single namespace, with `*` on everything there, is not in it, although Argo CD may take Applications from that namespace. And whoever may write Applications in every namespace gets the step to each controller that is known, without a warning about others.
-- Not followed: writing the projects, ConfigMaps and Secrets of Argo CD, deleting an Application, which can delete what it deployed, the accounts of Argo CD itself for its UI and API, and other clusters that it manages. If Argo CD is set to deploy as another ServiceAccount (`application.sync.impersonation.enabled`), the step shows more than an Application gets.
+- Argo CD can take Applications from other namespaces, and these can name only a project that has their namespace in its `sourceNamespaces`. Whoever may write Applications in such a namespace gets the step to what these projects allow. Argo CD must be set to take them from there too, which the tool does not read, so the note of the step says that. If the projects are not known, there is one warning instead, which names all of these namespaces.
+- Neither warning about who may write these objects is given for a rule that allows all resources without naming the API group `argoproj.io`. So the administrator of a single namespace, with `*` on everything there, is not in it, although Argo CD may take Applications from that namespace.
+- The settings of Argo CD can allow more than a project says: global projects, which are in a ConfigMap, and clusters registered for one project, which are in Secrets. The tool reads neither. For Applications in the namespace of Argo CD it takes all projects together, so a global project hides nothing there. That can show more than there is, such as where one project allows everything in another cluster and a second one allows ConfigMaps in this one; the note of the step says then that it needs a global project. For those in other namespaces, and for such a cluster, a path can be missing.
+- Not followed: writing only the projects, or the ConfigMaps and Secrets of Argo CD, an Application that deploys an object of another operator or another Application, deleting an Application, which can delete what it deployed, the accounts of Argo CD itself for its UI and API, and other clusters that it manages. If Argo CD is set to deploy as another ServiceAccount (`application.sync.impersonation.enabled`), the step shows more than an Application gets.
 
 #### Through Flux
 
@@ -449,7 +451,7 @@ The exit code is 2 if the change adds a path, for a subject or for pods, also wh
 - A Job that the cluster has run already is not news by itself if `--with` has it again for the same ServiceAccount. If the change also lets somebody run privileged pods, the way to that ServiceAccount is shown as added, as if the Job ran again.
 - `--iam-dir` counts for both sides, so a change of IAM policies or access entries does not show. A change of `aws-auth` does, if its manifest is in `--with`. Against a cluster, everybody in it counts as new, because the one of the cluster is not read.
 - A way over a change of `aws-auth` (`edit-aws-auth`) that was there does not hide a new one that needs no `aws-auth`: the cluster may no longer read it.
-- Manifests without a namespace get that of `-n`, and against a cluster else that of the kubeconfig, as with `kubectl apply`.
+- Manifests without a namespace get that of `-n`, and against a cluster else that of the kubeconfig, as with `kubectl apply`. A project (AppProject) of Argo CD without one counts for every Argo CD instead.
 
 Flags: `-f`, `--iam-dir`, `--eks-cluster`, `--to`, `--with`, `--velero-namespace`, `-o table|json|yaml`.
 
@@ -560,6 +562,14 @@ rules:
   verbs: [list]
 - apiGroups: [batch]
   resources: [jobs, cronjobs]
+  verbs: [list]
+```
+
+Where Argo CD runs, `paths` and `who-can` also list its projects. Without this rule there is a warning, and the projects count as open:
+
+```yaml
+- apiGroups: [argoproj.io]
+  resources: [appprojects]
   verbs: [list]
 ```
 
@@ -770,7 +780,7 @@ jobs:
 
       - name: Audit agent permissions
         id: agentguard
-        uses: alexremn/kubectl-agentguard@v0.20.0
+        uses: alexremn/kubectl-agentguard@v0.21.0
         with:
           paths: |
             manifests
@@ -784,7 +794,7 @@ jobs:
           sarif_file: ${{ steps.agentguard.outputs.sarif-file }}
 ```
 
-Use the latest release in place of `v0.20.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
+Use the latest release in place of `v0.21.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
 
 ### Inputs
 
