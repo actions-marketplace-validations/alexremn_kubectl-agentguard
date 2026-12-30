@@ -7,7 +7,7 @@ Audit Kubernetes RBAC and EKS IAM for what a prompt-injected or buggy AI agent c
 What it is:
 
 - A static audit of declared permissions, with thirteen rules (AG001-AG013).
-- Read-only. Against a cluster it sends `list` requests and nothing else, and it never reads Secrets.
+- Read-only. Against a cluster it sends `list` requests, and for the question about data loss it asks the API server which resources it serves. It sends nothing else, and it never reads Secrets.
 - One binary that runs as a `kubectl` plugin, on its own, or as a GitHub Action.
 
 What it is not:
@@ -16,7 +16,7 @@ What it is not:
 - It does not block or change anything. `suggest` prints a proposal; you decide whether to apply it.
 - It does not find every dangerous permission, and of IAM it knows only what makes an administrator or hands out roles. Access to data, such as S3, Secrets Manager or RDS, is not assessed. Read [Limits](#limits) before you rely on a clean result.
 
-Status: v0.22.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
+Status: v0.25.0 is the latest release. [CHANGELOG.md](CHANGELOG.md) says what changed.
 
 ![audit, explain and suggest on the examples](docs/demo.gif)
 
@@ -209,8 +209,9 @@ aws-admin: reached by 1 of 1 subject
 | `cluster-admin` | Full control of the cluster. |
 | `secrets` | Reading every Secret, or those of `kube-system`, also by running a pod that mounts them or [through cert-manager](#through-cert-manager). |
 | `aws-admin` | An IAM role with a policy that AG009 looks for, its own or one that it can assume. Needs `--iam-dir`. |
-| `data-loss` | Destroying the data of a PersistentVolumeClaim for good, for each claim. See [Losing data](#losing-data). |
+| `data-loss` | Destroying the data of a PersistentVolumeClaim for good, for each claim, and for each volume that is left without its claim. See [Losing data](#losing-data). |
 | `pvc:<namespace>/<name>` | The same for one claim. |
+| `pv:<name>` | The same for one volume whose claim is gone. |
 | a subject | Acting as it, written as in [Subjects](#subjects). |
 
 The steps are running a pod as a ServiceAccount, getting into its pods, minting its token, a privileged pod, impersonation, `bind` and `escalate`, mutating admission webhooks, full control of a namespace, [the hooks of Velero](#through-velero), [the Applications of Argo CD](#through-argo-cd), [the HelmReleases and Kustomizations of Flux](#through-flux), [the pods of Argo Workflows and Tekton](#through-argo-workflows-and-tekton), [the Issuers of cert-manager](#through-cert-manager), [the stores of External Secrets](#through-external-secrets), [the objects of Crossplane](#through-crossplane), IAM roles, and on EKS [the way from an IAM role into the cluster](#from-aws-into-the-cluster). Impersonation gives no credentials, so it does not lead on to the IAM role of a ServiceAccount or to a second impersonation. Without `--to`, the goals are the first three. Only a shortest path for each subject and goal is shown. In a cluster the whole cluster is read, also with `-n`, because a path can lead through any namespace. No path is not proof of safety: see [Limits](#limits).
@@ -356,14 +357,21 @@ A SecretStore of [External Secrets](https://external-secrets.io) names a server 
 
 | Step | Through | To |
 |---|---|---|
-| `crossplane-object` | Objects of provider-kubernetes, Releases of provider-helm | the ServiceAccount of that provider |
+| `crossplane-object` | Objects and ObservedObjectCollections of provider-kubernetes, Releases of provider-helm | the ServiceAccount of that provider |
 | `crossplane-compose` | Compositions and new revisions of them, and Operations, CronOperations and WatchOperations if Crossplane runs with `--enable-operations` | the ServiceAccount of Crossplane |
 | `crossplane-package` | Configurations, Providers, Functions, their revisions, the Lock, ImageConfigs, DeploymentRuntimeConfigs and ControllerConfigs | the ServiceAccounts that packages run as, that of Crossplane, and every Secret if the RBAC manager runs |
 
-- The note of each step says what else it takes, such as a ProviderConfig with the identity of the provider, a composite resource that uses the Composition, or a package that uses the runtime config. The tool does not read these objects. So a step can show too much, for example where the ProviderConfig names another cluster.
+- The note of each step says what else it takes, such as a composite resource that uses the Composition, or a package that uses the runtime config. The tool does not read these objects, so a step can show too much.
+- An Object or a Release needs a ProviderConfig that it can name: without one the provider does nothing with it, so `crossplane-object` is not there. An object without a namespace can name any ProviderConfig of its API group. One in a namespace can name a ProviderConfig of that namespace and any ClusterProviderConfig. If the subject may make a ProviderConfig that fits, the step is there too.
+- The note says what the ProviderConfig means. With `credentials.source: InjectedIdentity` and no `identity`, the provider makes what the object describes as its own ServiceAccount in this cluster, and the note names that ProviderConfig. Any other source is a kubeconfig, in a Secret, a variable or a file that the tool does not read, so where the object itself lands is not known.
+- The step stays with a kubeconfig too. The provider reads what the object refers to (`references` of an Object, `valuesFrom` and `patchesFrom` of a Release) with its own ServiceAccount, whatever the ProviderConfig says. So here the step shows more than the object can do: it reads with the permissions of the provider, and does not make things with them.
+- Whoever may make a ProviderConfig that fits, change one that is there, or write Secrets in the namespace of the Secret with its kubeconfig, can give the provider its own login. Then the note says that the subject can write it too. The names in a rule are not looked at here: a rule for one ProviderConfig or one Secret counts for all of its namespace.
+- A new ProviderConfig counts only if the same subject may write the object. If one identity may write Objects and another one that it can act as may make ProviderConfigs, neither gets the step from that.
+- An ObservedObjectCollection of the provider for Kubernetes makes it list objects of a chosen kind, in any namespace, with the login of a ProviderConfig, and keep each one in an Object. So whoever may write a collection gets `crossplane-object` too, with a note that says so, if a ProviderConfig that it can name gives the provider its own login, if the subject can give it that login as above, or if the ProviderConfigs are not known. A ProviderConfig with a kubeconfig or with the login of a cloud counts as another login, and with that there is no step. The tool reads neither the kubeconfig nor the Secret of a cloud login: a kubeconfig that leads back to this cluster is not followed, and whoever may write the Secret of a cloud login is not counted. This step shows more than a collection gives: the provider only reads for it, so what follows from other permissions of the provider does not follow from a collection, and the result is only for whoever may read Objects. Where the provider runs with `--sanitize-secrets`, it keeps the data of Secrets out of Objects; the tool does not read that flag.
+- Where the ProviderConfigs are not known, the step stays, and its note says `if the ProviderConfig says so`. That is so against a cluster in which they cannot be listed or the provider is too old to have that kind, and in files that have no ProviderConfig of that provider at all. Files with one are taken to have all of that provider.
 - An Object or a Release in a namespace is not limited to that namespace. Whoever may write a Provider or a Function, or change a revision of one, and may also write a runtime config chooses the ServiceAccount of the package, among those of the namespace in which packages run. A runtime config alone counts only where there is one to change. A changed revision leads to the packages of its kind that run, of the revisions that the rule names if it names any, and to the ServiceAccounts that a runtime config names.
 - Crossplane is known by its arguments `core start`, the RBAC manager by `rbac start`, and the two providers by the name of their image, or by the label `pkg.crossplane.io/provider` on a pod whose container is named `package-runtime`, as Crossplane writes it. A flag with a value of its own before `core` hides Crossplane. The namespace in which packages run is read from `--namespace` or `POD_NAMESPACE`. With `--package-runtime=External`, Crossplane runs no packages.
-- If somebody may write these objects, by a rule that names them or their API group, and the input has no running Crossplane, or no such provider for Objects and Releases, there is a warning. Where Crossplane runs with Operations switched off, or does not run packages itself, these give neither a step nor a warning.
+- If somebody may write these objects, by a rule that names them or their API group, and the input has no running Crossplane, or no such provider for Objects, ObservedObjectCollections and Releases, there is a warning. Where Crossplane runs with Operations switched off, or does not run packages itself, these give neither a step nor a warning.
 - Not followed: composite resources and claims, because what they give depends on the Composition; other providers, such as those for AWS, which act outside the cluster; CompositeResourceDefinitions; and the credentials that a function gets. `audit`, `explain` and `suggest` do not count any of this.
 
 #### Over a node
@@ -406,6 +414,10 @@ pvc:shop/uploads: reached by 2 of 3 subjects
 The last step is one of these. The steps before it are those of the other goals.
 
 - `delete-volume`: deleting the claim, its namespace, or a StatefulSet that deletes its claims (`persistentVolumeClaimRetentionPolicy`), or scaling that one down. This counts only if the volume goes with the claim. With the reclaim policy `Retain` it stays.
+  - The garbage collector of Kubernetes deletes an object whose owner is gone, so these count in the same way, each with a note that says so: `patch` or `update` on the claim or on its `status`, which can then name an owner that does not exist; `delete` on an object that the claim names as its owner, such as the Cluster of a database operator; `patch` or `update` on that owner, or on the `status` of one of a built-in kind other than a Pod, which can be given an owner that does not exist; and `delete` on the CustomResourceDefinition of that owner.
+  - An owner reference names a kind, and an RBAC rule a resource. Against a cluster the tool asks the API server which resource the kind is, which every user may do. It asks only about API versions that the cluster serves. In files it takes that from a CustomResourceDefinition in the files, also in those of `--with`, and knows the built-in kinds, which count as having a namespace. Two definitions that disagree leave the kind unknown, but a change of `--with` cannot say otherwise what is known already. Against a cluster, a kind that only a change of `--with` names is not asked for: put its CustomResourceDefinition in the change. Every kind that is not built in is taken to have a CustomResourceDefinition. For a kind that it cannot place there is a warning, and who can delete or change such an owner is not looked at.
+  - A claim with more than one owner goes only when all of them are gone. Who can bring that about is not looked at: a warning counts such claims, and for them only a change of the claim itself counts.
+  - The owner itself is not read, so the owner of an owner is not followed. Where the admission plugin `OwnerReferencesPermissionEnforcement` is on, as in OpenShift, changing the owners of an object needs `delete` on it anyway. The tool does not see admission plugins and counts the change.
 - `change-volume`: `patch` or `update` on the PersistentVolume, or `create` on PersistentVolumes. Each is enough to destroy the data, also with `Retain`: a new PersistentVolume can name the same disk and delete it.
 - `mount-volume`: running a pod in the namespace of the claim. It can mount the claim and overwrite what is there.
 - `exec-into`: a command, another image or a new container in a running pod that can write to the claim.
@@ -413,6 +425,14 @@ The last step is one of these. The steps before it are those of the other goals.
 - `full-control` and the like, of the namespace or the cluster.
 
 If another claim or PersistentVolume is for the same disk, all of this through that one counts as well, and the step names it.
+
+A volume with the reclaim policy `Retain` stays when its claim is deleted, and is then often the only copy of the data. Against a cluster, each PersistentVolume in the phase `Released` with that policy is a goal of its own, `pv:<name>`, unless a claim has its disk through another volume: then it counts for that claim.
+
+- Its last step is `change-volume`, or `full-control` of the cluster. Whoever can change the volume can give it the policy `Delete`, and the cluster then deletes its disk if the storage can do that.
+- `delete` on the volume does not count: with `Retain` the disk stays. Rights on claims, pods and namespaces do not count either: nobody can bind such a volume without changing it first.
+- A snapshot of its disk, and a Velero backup of the claim that it had, save it as they save a claim.
+- A volume that names a claim by its UID is the volume of no other claim: a new claim of the old name, or one that names the volume, stays without it and has no data. With `--with`, a claim of the change counts for such a volume only if the change also has a new PersistentVolume for the same disk, and there is a warning about that volume. A change that gives the released volume another reclaim policy leaves it a goal, with a warning that the cluster then destroys its data. A change that takes the claim reference off such a volume, so that a claim can bind it again, is not seen as that.
+- Not looked at: a volume in the phase `Available` or `Failed`; a released volume with another policy, which the cluster is deleting already; a volume in a file, whose phase says nothing about a cluster; the node of a local volume.
 
 A snapshot saves the data, but only from those who cannot destroy it too. So a subject is listed if it can also destroy every snapshot of the claim, over any number of steps, and the last step says how. A snapshot goes with its VolumeSnapshot, the namespace of that, or the type VolumeSnapshot in the cluster, unless its content has the deletion policy `Retain`. Deleting only the VolumeSnapshotContent, or that type, destroys nothing while a VolumeSnapshot holds it, so it counts only if none is bound to it or if that one is being deleted. Whoever may change or create VolumeSnapshotContents counts as able to destroy it in any case.
 
@@ -468,6 +488,7 @@ The exit code is 2 if the change adds a path, for a subject or for pods, also wh
 - `--iam-dir` counts for both sides, so a change of IAM policies or access entries does not show. A change of `aws-auth` does, if its manifest is in `--with`. Against a cluster, everybody in it counts as new, because the one of the cluster is not read.
 - A way over a change of `aws-auth` (`edit-aws-auth`) that was there does not hide a new one that needs no `aws-auth`: the cluster may no longer read it.
 - Manifests without a namespace get that of `-n`, and against a cluster else that of the kubeconfig, as with `kubectl apply`. A project (AppProject) of Argo CD without one counts for every Argo CD instead.
+- A ProviderConfig of Crossplane in the change counts only where those of its provider are known before it: listed from the cluster, or in the files of `-f`. Else the step through an Object is there already, on both sides. Where they are known, it adds a path only if it is the first one that the object can name. A second one changes the note at most.
 
 Flags: `-f`, `--iam-dir`, `--eks-cluster`, `--to`, `--with`, `--velero-namespace`, `-o table|json|yaml`.
 
@@ -586,6 +607,14 @@ Where Argo CD runs, `paths` and `who-can` also list its projects. Without this r
 ```yaml
 - apiGroups: [argoproj.io]
   resources: [appprojects]
+  verbs: [list]
+```
+
+Where provider-kubernetes or provider-helm of Crossplane runs, they also list its ProviderConfigs. Without this rule there is a warning, and the step through an Object or a Release stays as if a ProviderConfig allowed it:
+
+```yaml
+- apiGroups: [kubernetes.crossplane.io, kubernetes.m.crossplane.io, helm.crossplane.io, helm.m.crossplane.io]
+  resources: [providerconfigs, clusterproviderconfigs]
   verbs: [list]
 ```
 
@@ -796,7 +825,7 @@ jobs:
 
       - name: Audit agent permissions
         id: agentguard
-        uses: alexremn/kubectl-agentguard@v0.22.0
+        uses: alexremn/kubectl-agentguard@v0.25.0
         with:
           paths: |
             manifests
@@ -810,7 +839,7 @@ jobs:
           sarif_file: ${{ steps.agentguard.outputs.sarif-file }}
 ```
 
-Use the latest release in place of `v0.22.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
+Use the latest release in place of `v0.25.0`. Only v0.1.0 has the Action at another path, `alexremn/kubectl-agentguard/action@v0.1.0`. In a private repository, the upload also needs code scanning to be enabled and the permission `actions: read`.
 
 ### Inputs
 
@@ -873,7 +902,7 @@ General:
 - The blast radius follows escalation paths for one step only; `paths` follows them all the way.
 - `paths` and `who-can` know the steps that [paths](#paths) lists and no others, so what "nor does any rule cover" says above holds for them too. Nor do they follow what AG011, AG012 and AG013 report, or writes to admission policies: a subject with such a grant can reach more than they say. They take a namespace as a whole: a grant limited to one pod or workload counts as access to every ServiceAccount of its namespace (only the way over a node goes by the name of the pod), and a grant to change one role or binding as access to any. They do not follow constrained impersonation, which is a warning, `bind` on Roles, `bind` limited to ClusterRoles other than `cluster-admin`, `escalate` with only `create` (a new role could be aggregated into one that the subject has), or the way from a pod to the IAM role of its node. They reach the subjects that the input names; of the others only what all ServiceAccounts of a namespace are allowed. An IAM role belongs to the ServiceAccount that has the annotation or the Pod Identity association; one that a role trusts without either is not followed, although its token is enough, and `audit` reports a role on its own if no ServiceAccount is linked to it.
 - Of a node, `paths` and `who-can` know only the tokens of the ServiceAccounts and IAM roles of the pods on it. They do not know the Secrets that these pods mount, the identity of the kubelet, or what a control plane node has: there it is cluster-admin. They read the Pod Security labels, but not other admission policies (such as Kyverno, Gatekeeper or ValidatingAdmissionPolicy), the defaults and exemptions in the configuration of the API server, or node types that run no privileged pods, such as EKS Fargate. They miss a pod whose way to the node is a PersistentVolume, an ephemeral container that it already has, or a Windows HostProcess container, and somebody who runs pods with one identity and changes the Pod Security label with another. If a grant names a pod, they find its workload by that name, and miss it when Kubernetes has shortened the name, as it does for a DaemonSet from 58 characters and a Deployment from about 47. In files, a pod that is over counts like one that runs. Against a cluster it does not, nor does a Job that has finished, although it can come back, such as a hook of Helm that is made anew with each upgrade. The tool believes the status there, which whoever can write `pods/status` or `jobs/status` can change. `audit`, `explain` and `suggest` do not follow a pod to its node at all; `audit` says so in a note.
-- `paths --to data-loss` does not know every way to lose data. It does not follow owner references: whoever can change a claim can name an owner that does not exist, and the garbage collector then deletes the claim. It does not look at operators that own claims, at volumes that are left after their claim was deleted, at object storage, or at what somebody with rights in AWS can do to a disk or a stored snapshot. A snapshot on the same storage as the volume counts as a backup. Whether two volumes are for the same disk is only known for CSI volumes. A claim that can only be read by all its pods (`ReadOnlyMany`) counts like any other.
+- `paths --to data-loss` does not know every way to lose data. It follows the owner references of a claim one step, to the object that the claim names, and not beyond. Of the volumes without a claim it looks only at those that the cluster calls released and that have the reclaim policy `Retain`. It does not look at object storage, or at what somebody with rights in AWS can do to a disk or a stored snapshot. A snapshot on the same storage as the volume counts as a backup. Whether two volumes are for the same disk is only known for CSI volumes. A claim that can only be read by all its pods (`ReadOnlyMany`) counts like any other.
 - `paths` stops with an error when the result would have more than 100,000 steps and resource names. Name a subject then.
 - A pod has a token of the API server if it mounts that of its ServiceAccount or projects one with an audience that Kubernetes, kubeadm, k3s or RKE2 use by default. An audience of your own (`--api-audiences`, `--service-account-issuer`) is not known: a pod that turns automounting off and projects a token with it counts as one without a token. Nor does the audit read Secrets: a pod that mounts the Secret with the token of another ServiceAccount does not count as that one, for `paths --with` neither.
 - `paths --with` takes the pods of a workload in the change to be what its manifest says. An admission webhook can give them more, and so can fields that the manifest omits and `kubectl apply` therefore leaves: `privileged` from the old one and `runAsUser: 0` from the new one are access to the node only together.

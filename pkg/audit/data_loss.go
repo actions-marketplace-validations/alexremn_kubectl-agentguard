@@ -9,12 +9,24 @@ import (
 	"github.com/alexremn/kubectl-agentguard/pkg/kube"
 )
 
-// GoalDataLoss stands for every PersistentVolumeClaim of the input. The goal of one is claimGoal.
+// GoalDataLoss stands for every PersistentVolumeClaim of the input, and for every volume that is left without its claim. The
+// goal of one is claimGoal.
 const GoalDataLoss = "data-loss"
 
-const claimPrefix = "pvc:"
+const (
+	claimPrefix  = "pvc:"
+	volumePrefix = "pv:"
+)
 
-func claimGoal(c *kube.Claim) string { return claimPrefix + c.Namespace + "/" + c.Name }
+// isLeft reports whether c is no claim but a volume whose claim is gone, as in kube.Volumes.Released.
+func isLeft(c *kube.Claim) bool { return c.Namespace == "" }
+
+func claimGoal(c *kube.Claim) string {
+	if isLeft(c) {
+		return volumePrefix + c.Name
+	}
+	return claimPrefix + c.Namespace + "/" + c.Name
+}
 
 // The kinds of the last step to the loss of a claim, besides those that also lead elsewhere.
 const (
@@ -31,7 +43,7 @@ const (
 
 // IsAboutData reports whether a goal needs kube.Snapshot.Volumes.
 func IsAboutData(goal string) bool {
-	return goal == GoalDataLoss || strings.HasPrefix(goal, claimPrefix)
+	return goal == GoalDataLoss || strings.HasPrefix(goal, claimPrefix) || strings.HasPrefix(goal, volumePrefix)
 }
 
 // claimsAsked returns the claims that goal is about, or nil and false for any other goal.
@@ -43,26 +55,35 @@ func (r *resolver) claimsAsked(goal string) (claims []*kube.Claim, isAsked bool,
 	if namespace, claim, ok := strings.Cut(name, "/"); isClaim && (!ok || namespace == "" || claim == "") {
 		return nil, true, fmt.Errorf("invalid goal %q: want %s<namespace>/<name>", goal, claimPrefix)
 	}
+	volume, isVolume := strings.CutPrefix(goal, volumePrefix)
+	if isVolume && volume == "" {
+		return nil, true, fmt.Errorf("invalid goal %q: want %s<name>", goal, volumePrefix)
+	}
 	if r.volumes != nil {
-		for i := range r.volumes.Claims {
-			if c := &r.volumes.Claims[i]; !isClaim || claimGoal(c) == goal {
-				claims = append(claims, c)
+		for _, list := range [][]kube.Claim{r.volumes.Claims, r.volumes.Released} {
+			for i := range list {
+				if c := &list[i]; goal == GoalDataLoss || claimGoal(c) == goal {
+					claims = append(claims, c)
+				}
 			}
 		}
 	}
-	if isClaim && len(claims) == 0 {
+	switch {
+	case isClaim && len(claims) == 0:
 		return nil, true, fmt.Errorf("the input has no PersistentVolumeClaim %s with a volume", name)
+	case isVolume && len(claims) == 0:
+		return nil, true, fmt.Errorf("the cluster has no released PersistentVolume %s with the reclaim policy Retain whose disk no claim has", volume)
 	}
 	return claims, true, nil
 }
 
 func (r *resolver) volumeWarnings() []string {
 	warnings := []string{elsewhereWarning}
-	if r.volumes == nil || len(r.volumes.Claims) == 0 {
+	if r.volumes == nil || len(r.volumes.Claims)+len(r.volumes.Released) == 0 {
 		warnings = append(warnings, "the input has no PersistentVolumeClaim with a volume")
 	}
 	if r.volumes != nil {
-		if slices.ContainsFunc(r.volumes.Claims, func(c kube.Claim) bool { return len(c.Copies) > 0 }) {
+		if slices.ContainsFunc(slices.Concat(r.volumes.Claims, r.volumes.Released), func(c kube.Claim) bool { return len(c.Copies) > 0 }) {
 			warnings = append(warnings, storageWarning)
 		}
 		warnings = append(warnings, r.volumes.Warnings...)
@@ -73,6 +94,7 @@ func (r *resolver) volumeWarnings() []string {
 // What the steps to a loss are about. The key of such a step has the place of the object, and its name if the grant has one.
 const (
 	theClaims       = "claims"
+	theForgedClaims = "claims with another owner"
 	theNamespaces   = "namespaces"
 	theSets         = "StatefulSets"
 	theReplicas     = "replicas"
@@ -117,7 +139,14 @@ const snapshotGroup = "snapshot.storage.k8s.io"
 var (
 	changeVerbs = []string{"patch", "update"}
 
-	claimProbes     = []probe{{resource: "persistentvolumeclaims", verbs: deleteVerbs}}
+	claimProbes = []probe{{resource: "persistentvolumeclaims", verbs: deleteVerbs}}
+	// The garbage collector deletes an object whose owner is gone, and whoever can change an object can name an owner that does
+	// not exist. So a claim also goes when it is changed, when its owner is deleted, and when that one is changed.
+	// A status takes all of the metadata of a claim, and so its owner references.
+	claimEdits      = []probe{{resource: "persistentvolumeclaims", verbs: changeVerbs}, {resource: "persistentvolumeclaims/status", verbs: changeVerbs}}
+	forgedNote      = "the claim can be given an owner that does not exist, and the garbage collector then deletes it"
+	ownerNote       = "the garbage collector deletes the claims that this object owns"
+	changedNote     = "the owner of the claim can be given an owner that does not exist, and the garbage collector then deletes both"
 	namespaceProbes = []probe{{resource: "namespaces", verbs: []string{"delete"}}} // a RoleBinding grants it for the namespace of the binding
 	// The controllers do the rest once the policy says Delete and the volume, or the snapshot, is no longer in use.
 	volumeProbes = []probe{{resource: "persistentvolumes", verbs: changeVerbs, clusterScoped: true}}
@@ -127,6 +156,7 @@ var (
 	contentMaker = probe{group: snapshotGroup, resource: "volumesnapshotcontents", verbs: createVerb, clusterScoped: true}
 
 	setNote      = "its StatefulSet deletes its claims"
+	releasedNote = "its claim is gone, and only the reclaim policy Retain keeps its disk"
 	setProbes    = []probe{{group: "apps", resource: "statefulsets", verbs: deleteVerbs}}
 	scaleProbes  = []probe{{group: "apps", resource: "statefulsets/scale", verbs: changeVerbs}}
 	typeProbes   = []probe{{group: "apiextensions.k8s.io", resource: "customresourcedefinitions", verbs: deleteVerbs, clusterScoped: true}}
@@ -168,6 +198,18 @@ func (r *resolver) addDataSteps(grants []grant, uses *claimUses, certain, others
 	add(deleteVolumeStep, theContents, "", contentDrops)
 	add(changeVolumeStep, theContentRules, "", contentEdits)
 	add(deleteVolumeStep, theTypes, "", typeProbes)
+	add(deleteVolumeStep, theForgedClaims, forgedNote, claimEdits)
+	for i := range uses.owners {
+		o := &uses.owners[i]
+		add(deleteVolumeStep, theOwners(o), ownerNote, []probe{{group: o.Group, resource: o.Resource, verbs: deleteVerbs, clusterScoped: o.IsClusterScoped}})
+		changes := []probe{{group: o.Group, resource: o.Resource, verbs: changeVerbs, clusterScoped: o.IsClusterScoped}}
+		if !o.IsCustom && o.Resource != "pods" {
+			// The status of a built-in kind takes owner references as well. That of a custom kind and of a pod keeps them.
+			// ponytail: a few more built-in kinds keep them, none of which owns claims; a list of them, if one ever does
+			changes = append(changes, probe{group: o.Group, resource: o.Resource + "/status", verbs: changeVerbs, clusterScoped: o.IsClusterScoped})
+		}
+		add(deleteVolumeStep, theOwners(o), changedNote, changes)
+	}
 
 	for what, maker := range map[string]probe{theVolumes: volumeMaker, theContentRules: contentMaker} {
 		hits := append(scan(grants, []probe{maker}), applyHits(grants, maker)...)
@@ -230,7 +272,11 @@ type claimUses struct {
 	claims  map[[2]string]*kube.Claim
 	running []*kube.Workload
 	named   map[string][]*kube.Workload // those of all namespaces, by ownerName
+	owners  []kube.Owner                // one of each resource that owns a claim, without a name
 }
+
+// theOwners is what a step is about that deletes the objects of the resource of o, or that changes them.
+func theOwners(o *kube.Owner) string { return "owners: " + o.Resource + "." + o.Group }
 
 func (r *resolver) claimUses() *claimUses {
 	u := &claimUses{of: map[[2]string][]claimUse{}, users: map[string]bool{}, claims: map[[2]string]*kube.Claim{}, named: map[string][]*kube.Workload{}}
@@ -269,6 +315,11 @@ func (r *resolver) claimUses() *claimUses {
 	for _, claims := range [][]kube.Claim{r.volumes.Claims, r.volumes.Others} {
 		for i := range claims {
 			u.claims[[2]string{claims[i].Namespace, claims[i].Name}] = &claims[i]
+			for _, o := range claims[i].Owners {
+				if o.Name = ""; !slices.Contains(u.owners, o) {
+					u.owners = append(u.owners, o)
+				}
+			}
 		}
 	}
 	if len(sets) == 0 {
@@ -390,6 +441,9 @@ func (l *lossWays) to(c *kube.Claim) *ways {
 	}
 	var keys []string
 	for _, claim := range out.claims {
+		if isLeft(claim) { // nobody can bind or mount it without changing the volume first
+			continue
+		}
 		uses := l.uses.of[[2]string{claim.Namespace, claim.Name}]
 		out.uses = append(out.uses, uses...)
 		keys = append(keys, claimKeys(claim, uses)...)
@@ -429,6 +483,14 @@ func claimKeys(c *kube.Claim, uses []claimUse) []string {
 			}
 			if set.DeletesClaimsWhenScaled {
 				keys = append(keys, dataKeys(theReplicas, c.Namespace, set.Ref.Name)...)
+			}
+		}
+		keys = append(keys, dataKeys(theForgedClaims, c.Namespace, c.Name)...)
+		for i := range c.Owners { // a grant for an owner without a namespace is for all namespaces, which these keys have too
+			o := &c.Owners[i]
+			keys = append(keys, dataKeys(theOwners(o), c.Namespace, o.Name)...)
+			if o.IsCustom {
+				keys = append(keys, dataKeys(theTypes, clusterScope, o.Resource+"."+o.Group)...)
 			}
 		}
 	}
@@ -510,6 +572,8 @@ func (r *resolver) explainLoss(l *loss, s Subject, steps []PathStep) []PathStep 
 	switch {
 	case last.Kind == deleteVolumeStep && l.claim.Reclaim == "":
 		last.Note = joinNotes(last.Note, "if the volume goes with the claim: its reclaim policy is not known")
+	case last.Kind == changeVolumeStep && isLeft(l.claim):
+		last.Note = joinNotes(last.Note, releasedNote)
 	case last.Kind == execStep && last.Note == "":
 		last.Note = l.entry(last.Evidence.ResourceNames).Ref.String() + " mounts it"
 	}

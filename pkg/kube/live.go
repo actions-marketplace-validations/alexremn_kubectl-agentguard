@@ -21,6 +21,8 @@ type LiveOptions struct {
 
 	AppProjects dynamic.Interface // also list the projects of Argo CD if it runs, with this client; nil for no
 
+	ProviderConfigs dynamic.Interface // also list those of the providers of Crossplane that run, with this client; nil for no
+
 	Volumes dynamic.Interface // also list what Snapshot.Volumes needs, the snapshots with this client; nil for no
 	// VeleroNamespace is the only namespace whose Velero backups count; "" for DefaultVeleroNamespace.
 	VeleroNamespace string
@@ -34,7 +36,8 @@ type listing struct {
 	list     pager.ListPageFunc
 }
 
-// LoadLive lists the RBAC objects, ServiceAccounts and workloads of a cluster. It issues no other verb than list.
+// LoadLive lists the RBAC objects, ServiceAccounts and workloads of a cluster. It issues no other verb than list, besides asking
+// which resources the cluster serves, for the owners of claims.
 func LoadLive(ctx context.Context, client kubernetes.Interface, opts LiveOptions) (*Snapshot, error) {
 	c := &collector{snap: &Snapshot{}}
 	for _, l := range accessListings(client, opts.Namespace) {
@@ -75,6 +78,11 @@ func LoadLive(ctx context.Context, client kubernetes.Interface, opts LiveOptions
 	c.finish()
 	if opts.AppProjects != nil {
 		if err := c.snap.listAppProjects(ctx, opts.AppProjects); err != nil {
+			return nil, err
+		}
+	}
+	if opts.ProviderConfigs != nil {
+		if err := c.snap.listProviderConfigs(ctx, opts.ProviderConfigs); err != nil {
 			return nil, err
 		}
 	}

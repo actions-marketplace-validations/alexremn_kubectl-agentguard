@@ -2,6 +2,39 @@
 
 All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `paths --to data-loss` also looks at the volumes that are left without their claim: against a cluster, each PersistentVolume in the phase `Released` with the reclaim policy `Retain` is a goal of its own, and `--to pv:<name>` asks about one. Whoever can `patch` or `update` it, or `create` PersistentVolumes, reaches it with the step `change-volume`, if they can also destroy its backups: a snapshot of its disk and a Velero backup of the claim that it had count as such. `delete` on it does not count, because the disk stays. A cluster with such volumes now has more goals in `--to data-loss`. With `--with`, a change that gives such a volume another reclaim policy gets a warning.
+
+### Fixed
+
+- A claim that names a PersistentVolume which is bound to another claim by its UID no longer counts as having that volume. Such a claim stays pending in the cluster and has no data. Before, it was a goal of `--to data-loss`, with the ways to the volume of the other claim.
+
+## 0.25.0 - 2026-12-30
+
+### Added
+
+- `paths --to data-loss`, `--to pvc:...` and `who-can` follow the owner references of a claim. The garbage collector deletes a claim whose owner is gone, so the step `delete-volume` is now also there for `patch` or `update` on the claim or on its `status`, which can name an owner that does not exist, for `delete`, `patch` or `update` on an object that the claim names as its owner, and for `delete` on the CustomResourceDefinition of that owner. Against a cluster the tool asks the API server which resource the kind of an owner is; in files it reads that from a CustomResourceDefinition. A kind that it cannot place gives a warning, which counts with `--strict`, and so does a claim with more than one owner, which goes only when all of them are gone.
+
+## 0.24.0 - 2026-12-29
+
+### Added
+
+- `paths` and `who-can` follow ObservedObjectCollections of Crossplane's provider for Kubernetes. A collection makes the provider list objects of a chosen kind with the login of a ProviderConfig and keep them in Objects. So whoever may write one gets the step `crossplane-object`, with a note of its own, if a ProviderConfig that the collection can name gives the provider its own login, if the ProviderConfigs are not known, or if the subject can give it that login: by making a ProviderConfig, changing one that is there, or writing Secrets in the namespace of the Secret with its kubeconfig. Without the provider in the input, collections are named in the warning about objects of Crossplane that no running controller takes, which counts with `--strict`.
+
+### Changed
+
+- For Objects and Releases of Crossplane, the note of `crossplane-object` now says that the subject can write the ProviderConfig too if it may change one that the object can name, or write Secrets in the namespace of the Secret with its kubeconfig. Until now only making a new ProviderConfig counted.
+
+## 0.23.0 - 2026-12-29
+
+### Changed
+
+- `paths` and `who-can` read the ProviderConfigs of Crossplane's providers for Kubernetes and Helm. Where an Object or a Release has no ProviderConfig to name and the subject cannot make one, the step `crossplane-object` is no longer there, because the provider does nothing with such an object. Otherwise the note of the step now says what the ProviderConfig means: the provider's own login (`InjectedIdentity`), with the name of the ProviderConfig, or another login, with which the provider still reads what the object refers to with its own permissions. Where the ProviderConfigs are not known, the step stays as it was.
+- Against a cluster in which one of these providers runs, `paths` and `who-can` now also list `providerconfigs` and `clusterproviderconfigs` of its API groups. Without that permission there is a warning, which counts with `--strict`, and the step stays as it was. The README has the rule.
+
 ## 0.22.0 - 2026-12-29
 
 ### Added

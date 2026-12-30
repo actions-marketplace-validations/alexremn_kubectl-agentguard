@@ -26,8 +26,11 @@ import (
 
 // Volumes is what the audit knows about the data in PersistentVolumeClaims.
 type Volumes struct {
-	Claims   []Claim // sorted and unique by namespace and name; of a cluster only those that have a volume
-	Others   []Claim // those of a change, or without a volume: no data of their own is lost, but they can get the disk of one of Claims
+	Claims []Claim // sorted and unique by namespace and name; of a cluster only those that have a volume
+	Others []Claim // those of a change, or without a volume: no data of their own is lost, but they can get the disk of one of Claims
+	// Released has the volumes that were retained when their claim was deleted, and whose disk no claim has now. Each is a
+	// Claim without a namespace, with the name of the volume. Only a cluster can tell.
+	Released []Claim
 	Warnings []string
 
 	data      volumeCollector
@@ -43,6 +46,7 @@ type Claim struct {
 	Backups         []Backup
 	Copies          []Copy      // the newest first
 	SameDisk        [][2]string // the namespaces and names of the other claims on the same disk
+	Owners          []Owner     // the owner of a claim that has one, if its resource is known
 
 	disks []stored // of its volumes, if they are CSI volumes
 }
@@ -90,7 +94,8 @@ type volumeCollector struct {
 	classes     []storagev1.StorageClass
 	contents    []snapshotContent
 	velero      []veleroObject
-	moreSecrets map[[2]string][]string // those that a change gives to a BackupStorageLocation, besides its own
+	kinds       map[schema.GroupKind]ownerKind // of the owners of claims: from the CustomResourceDefinitions in files, or from the cluster
+	moreSecrets map[[2]string][]string         // those that a change gives to a BackupStorageLocation, besides its own
 	// veleroNamespace is the namespace whose backups count, and now the time that says which of them have expired.
 	veleroNamespace string
 	now             time.Time
@@ -150,6 +155,8 @@ func (l *loader) addVolumeManifest(gk schema.GroupKind, raw []byte, source Sourc
 		if err = utiljson.Unmarshal(raw, &class); err == nil {
 			l.data.classes = append(l.data.classes, class)
 		}
+	case schema.GroupKind{Group: crdGroup, Kind: "CustomResourceDefinition"}:
+		err = l.data.addOwnerKind(raw)
 	case schema.GroupKind{Group: snapshotContents.Group, Kind: "VolumeSnapshotContent"}:
 		var content snapshotContent
 		if err = utiljson.Unmarshal(raw, &content); err == nil {
@@ -216,6 +223,7 @@ func (c *collector) listVolumes(ctx context.Context, core kubernetes.Interface, 
 			return fmt.Errorf("cannot list %s (the question about data loss needs \"list\" on it): %w", l.resource, err)
 		}
 	}
+	c.data.askOwnerKinds(core.Discovery())
 	err := c.list(ctx, listing{snapshotContents.Resource, page(client.Resource(snapshotContents).List)})
 	switch {
 	case apierrors.IsNotFound(err): // the cluster has no snapshots
@@ -253,12 +261,32 @@ func (d *volumeCollector) resolve(isOffline bool) *Volumes {
 	}
 	backups := d.backups(isOffline)
 	copies, warnings := d.copies(isOffline, d.now)
-	add := func(to *[]Claim, c *corev1.PersistentVolumeClaim) {
-		claim, volumes := Claim{Namespace: c.Namespace, Name: c.Name, Copies: copies[string(c.UID)]}, byName[c.Spec.VolumeName]
-		if c.Spec.VolumeName != "" {
-			claim.Volumes = []string{c.Spec.VolumeName}
-		} else {
+	owners := map[[2]string][]metav1.OwnerReference{} // of a claim, whichever of its definitions names them
+	// volumesOf returns the volumes that c has or can get. One that names another claim by its UID is not among them: the
+	// cluster binds it to no other, also not to a new claim of the same name.
+	volumesOf := func(c *corev1.PersistentVolumeClaim) []*corev1.PersistentVolume {
+		volumes := byName[c.Spec.VolumeName]
+		if c.Spec.VolumeName == "" {
 			volumes = byClaim[[2]string{c.Namespace, c.Name}]
+		}
+		return slices.DeleteFunc(slices.Clone(volumes), func(v *corev1.PersistentVolume) bool {
+			ref := v.Spec.ClaimRef
+			switch {
+			case ref == nil || ref.UID == "":
+				return false
+			case c.UID != "":
+				return ref.UID != c.UID
+			}
+			// A claim of a file has no UID yet. A released volume names a claim that is gone, and none that comes.
+			isSame := cmp.Or(ref.Namespace, corev1.NamespaceDefault) == c.Namespace && ref.Name == c.Name
+			return !isSame || !isOffline && v.Status.Phase == corev1.VolumeReleased
+		})
+	}
+	add := func(to *[]Claim, c *corev1.PersistentVolumeClaim) {
+		owners[[2]string{c.Namespace, c.Name}] = addOwners(owners[[2]string{c.Namespace, c.Name}], c)
+		claim, volumes := Claim{Namespace: c.Namespace, Name: c.Name, Copies: copies[string(c.UID)]}, volumesOf(c)
+		if c.Spec.VolumeName != "" && len(byName[c.Spec.VolumeName]) == 0 { // a volume that is not known still has its name
+			claim.Volumes = []string{c.Spec.VolumeName}
 		}
 		for i, v := range volumes { // files can define it twice
 			if i == 0 {
@@ -281,7 +309,8 @@ func (d *volumeCollector) resolve(isOffline bool) *Volumes {
 	isDefined := map[[2]string]bool{}
 	for i := range d.claims {
 		c := &d.claims[i]
-		if !isOffline && c.Spec.VolumeName == "" { // it has no data yet
+		isOfAnother := len(byName[c.Spec.VolumeName]) > 0 && len(volumesOf(c)) == 0
+		if !isOffline && (c.Spec.VolumeName == "" || isOfAnother) { // it has no data yet
 			add(&out.Others, c)
 			continue
 		}
@@ -297,7 +326,8 @@ func (d *volumeCollector) resolve(isOffline bool) *Volumes {
 	for i := range d.others {
 		c := &d.others[i]
 		switch key := [2]string{c.Namespace, c.Name}; {
-		case d.isBound[key]:
+		case d.isBound[key]: // it keeps its volume, and has the owners that the change gives it besides
+			owners[key] = addOwners(owners[key], c)
 		case isDefined[key]:
 			add(&out.Claims, c)
 		default:
@@ -305,8 +335,38 @@ func (d *volumeCollector) resolve(isOffline bool) *Volumes {
 		}
 	}
 	out.Claims, out.Others = mergeClaims(out.Claims), mergeClaims(out.Others)
+	// The garbage collector deletes a claim only when all its owners are gone, so of several owners none alone decides.
+	unknown, several := map[schema.GroupKind]bool{}, 0
+	for _, claims := range [][]Claim{out.Claims, out.Others} {
+		for i := range claims {
+			switch refs := owners[[2]string{claims[i].Namespace, claims[i].Name}]; len(refs) {
+			case 0:
+			case 1:
+				claims[i].Owners = d.ownerOf(&refs[0], unknown)
+			default:
+				several++
+			}
+		}
+	}
+	for i := range d.volumes {
+		v := &d.volumes[i]
+		// A phase in a file says nothing about a cluster. A released volume with another policy is being deleted already.
+		if isOffline || v.Status.Phase != corev1.VolumeReleased || policyOf(v) != corev1.PersistentVolumeReclaimRetain {
+			continue
+		}
+		left := Claim{Name: v.Name, Volumes: []string{v.Name}, Reclaim: corev1.PersistentVolumeReclaimRetain}
+		if csi := v.Spec.CSI; csi != nil {
+			left.disks = []stored{{csi.Driver, csi.VolumeHandle}}
+			left.Backups = backups[left.disks[0]]
+		}
+		if ref := v.Spec.ClaimRef; ref != nil { // Velero made its copies of the claim, which the volume still names
+			left.Copies = copies[string(ref.UID)]
+		}
+		out.Released = append(out.Released, left)
+	}
+	out.Released = mergeClaims(out.Released) // with a change there can be two of a name
 	out.findSharedDisks()
-	out.Warnings = append(out.Warnings, warnings...)
+	out.Warnings = append(append(out.Warnings, warnings...), ownerWarnings(unknown, several)...)
 	return out
 }
 
@@ -375,6 +435,20 @@ func (v *Volumes) findSharedDisks() {
 		}
 		c.SameDisk = slices.DeleteFunc(c.SameDisk, func(other [2]string) bool { return other == [2]string{c.Namespace, c.Name} })
 	})
+	isClaimed := map[stored]bool{}
+	for i := range v.Claims {
+		for _, disk := range v.Claims[i].disks {
+			isClaimed[disk] = true
+		}
+	}
+	// What happens to a volume for the disk of a claim counts for that claim, which names the volume.
+	v.Released = slices.DeleteFunc(v.Released, func(c Claim) bool { return len(c.disks) > 0 && isClaimed[c.disks[0]] })
+	for i := range v.Released { // a claim of a change can get the disk: then what happens through that claim counts
+		for _, disk := range v.Released[i].disks {
+			v.Released[i].Volumes = appendNew(v.Released[i].Volumes, volumes[disk]...)
+			v.Released[i].SameDisk = appendNew(v.Released[i].SameDisk, claims[disk]...)
+		}
+	}
 	if len(v.tooMany) > 0 {
 		v.Warnings = append(v.Warnings, fmt.Sprintf("more than %d volumes or claims are for the same disk: only the first %d are looked at", maxSharing, maxSharing))
 	}
@@ -470,7 +544,16 @@ func (v *Volumes) with(change *volumeCollector, isBoth bool) (*Volumes, error) {
 		return nil, nil
 	}
 	d := v.data
+	d.kinds = maps.Clone(v.data.kinds) // the change can say what more kinds are, and v keeps its own
+	for gk, kind := range change.kinds {
+		if _, isThere := d.kinds[gk]; !isThere { // a cluster takes no second type for a kind, so a change cannot make a kind unknown
+			d.setOwnerKind(gk, kind)
+		}
+	}
 	d.warnings, d.others = slices.Concat(v.data.warnings, change.warnings, v.aliasWarnings(change)), slices.Concat(change.claims, change.made)
+	for i := range d.others { // a saved manifest can have a UID, but the cluster gives a claim that it makes one of its own
+		d.others[i].UID = ""
+	}
 	var warnings []string
 	d.velero, d.moreSecrets, warnings = v.data.withVelero(change.velero)
 	d.warnings = append(d.warnings, warnings...)
@@ -494,12 +577,22 @@ func (v *Volumes) with(change *volumeCollector, isBoth bool) (*Volumes, error) {
 	for i := range change.volumes {
 		n := change.volumes[i]
 		isChanged[n.Name] = true
-		if o := old[n.Name]; o != nil { // kubectl apply leaves what a manifest does not say
+		n.Status = corev1.PersistentVolumeStatus{} // a file does not say it
+		if o := old[n.Name]; o != nil {            // kubectl apply leaves what a manifest does not say
+			n.Status = o.Status
 			n.Spec.PersistentVolumeReclaimPolicy = cmp.Or(n.Spec.PersistentVolumeReclaimPolicy, o.Spec.PersistentVolumeReclaimPolicy)
 			if n.Spec.PersistentVolumeSource == (corev1.PersistentVolumeSource{}) {
 				n.Spec.PersistentVolumeSource = o.Spec.PersistentVolumeSource
 			}
+			if ref := n.Spec.ClaimRef; ref != nil && ref.UID == "" && o.Spec.ClaimRef != nil { // the copies of a claim are found by it
+				n.Spec.ClaimRef = ref.DeepCopy()
+				n.Spec.ClaimRef.UID = o.Spec.ClaimRef.UID
+			}
 			n.Spec.ClaimRef = cmp.Or(n.Spec.ClaimRef, o.Spec.ClaimRef)
+			if o.Status.Phase == corev1.VolumeReleased && policyOf(o) == corev1.PersistentVolumeReclaimRetain && policyOf(&n) != corev1.PersistentVolumeReclaimRetain {
+				d.warnings = append(d.warnings, fmt.Sprintf("the change gives the released PersistentVolume %s the reclaim policy %s: the cluster then destroys its data", n.Name, policyOf(&n)))
+				n.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain // until then it is there to lose, and stays a goal
+			}
 		}
 		changed = append(changed, n)
 	}
@@ -567,26 +660,43 @@ func (v *Volumes) checkSharing(change *volumeCollector) error {
 			isTouched[disk] = true
 		}
 	}
-	for i := range v.Claims {
-		c := &v.Claims[i]
+	for _, c := range v.withData() {
 		if slices.ContainsFunc(c.disks, func(disk stored) bool { return isTouched[disk] && v.tooMany[disk] }) {
-			return fmt.Errorf("the change has a volume or claim for the same disk as the claim %s/%s, and more than %d are for that one: too many to look at", c.Namespace, c.Name, maxSharing)
+			return fmt.Errorf("the change has a volume or claim for the same disk as %s, and more than %d are for that one: too many to look at", nameOf(c), maxSharing)
 		}
 	}
 	return nil
+}
+
+// withData returns the claims that have a volume, and the volumes that are left without a claim.
+func (v *Volumes) withData() []*Claim {
+	out := make([]*Claim, 0, len(v.Claims)+len(v.Released))
+	for _, list := range [][]Claim{v.Claims, v.Released} {
+		for i := range list {
+			out = append(out, &list[i])
+		}
+	}
+	return out
+}
+
+// nameOf says in a message which claim c is, or which volume without a claim.
+func nameOf(c *Claim) string {
+	if c.Namespace == "" {
+		return "the released volume " + c.Name
+	}
+	return "the claim " + c.Namespace + "/" + c.Name
 }
 
 // aliasWarnings names the new objects of a change for a disk or a stored snapshot that is there already. Who gets at them is
 // not always known, and to apply them can be enough to lose the data.
 func (v *Volumes) aliasWarnings(change *volumeCollector) []string {
 	claimOf, isOld := map[stored]string{}, map[string]bool{}
-	for i := range v.Claims {
-		c := &v.Claims[i]
+	for _, c := range v.withData() {
 		for _, disk := range c.disks {
-			claimOf[disk] = cmp.Or(claimOf[disk], c.Namespace+"/"+c.Name)
+			claimOf[disk] = cmp.Or(claimOf[disk], nameOf(c))
 		}
 		for _, b := range c.Backups {
-			claimOf[b.stored] = cmp.Or(claimOf[b.stored], c.Namespace+"/"+c.Name)
+			claimOf[b.stored] = cmp.Or(claimOf[b.stored], nameOf(c))
 			isOld["content "+b.Content] = true
 		}
 	}
@@ -596,7 +706,7 @@ func (v *Volumes) aliasWarnings(change *volumeCollector) []string {
 	var out []string
 	warn := func(object string, of stored, what string) {
 		if claim, isTaken := claimOf[of]; isTaken {
-			out = append(out, fmt.Sprintf("%s of the change is for %s of the claim %s: whoever gets at it, or makes it go, gets at that data too", object, what, claim))
+			out = append(out, fmt.Sprintf("%s of the change is for %s of %s: whoever gets at it, or makes it go, gets at that data too", object, what, claim))
 		}
 	}
 	for i := range change.volumes {

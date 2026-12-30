@@ -34,15 +34,22 @@ const (
 	repointNote  = "Crossplane runs a revision as the ServiceAccount that its runtime config names, until its package names its own again"
 )
 
-// providedTypes are the types that a provider takes.
-var providedTypes = []struct {
+// providedType is a type that a provider takes.
+type providedType struct {
 	storeType
 	provider string
-}{
-	{storeType{"kubernetes.crossplane.io", "objects", "Object", true}, kube.CrossplaneKubernetes},
-	{storeType{"kubernetes.m.crossplane.io", "objects", "Object", false}, kube.CrossplaneKubernetes},
-	{storeType{"helm.crossplane.io", "releases", "Release", true}, kube.CrossplaneHelm},
-	{storeType{"helm.m.crossplane.io", "releases", "Release", false}, kube.CrossplaneHelm},
+	// lists is for a type that only makes the provider list objects, with the login of a ProviderConfig, and keep them in Objects.
+	lists bool
+}
+
+var providedTypes = []providedType{
+	{storeType{"kubernetes.crossplane.io", "objects", "Object", true}, kube.CrossplaneKubernetes, false},
+	{storeType{"kubernetes.m.crossplane.io", "objects", "Object", false}, kube.CrossplaneKubernetes, false},
+	{storeType{"helm.crossplane.io", "releases", "Release", true}, kube.CrossplaneHelm, false},
+	{storeType{"helm.m.crossplane.io", "releases", "Release", false}, kube.CrossplaneHelm, false},
+	// Last, as they do least: of several steps to one ServiceAccount the first is kept.
+	{storeType{"kubernetes.crossplane.io", "observedobjectcollections", "ObservedObjectCollection", true}, kube.CrossplaneKubernetes, true},
+	{storeType{"kubernetes.m.crossplane.io", "observedobjectcollections", "ObservedObjectCollection", false}, kube.CrossplaneKubernetes, true},
 }
 
 // coreTypes are the types that Crossplane itself takes. The search takes the first of several steps, so those that need less come
@@ -89,6 +96,8 @@ type crossplane struct {
 	// The ServiceAccounts of the packages that run, by the keys of their sets. One key for all of a namespace keeps the graph
 	// linear where many subjects can write packages and many packages run.
 	sets map[Subject][]string
+
+	configs map[string]*providerConfigs // of the providers, by API group; a group is missing when its ones are not known
 }
 
 func packagesIn(namespace string) string { return "crossplane packages in " + namespace }
@@ -112,7 +121,7 @@ func revisionKeys(kind, namespace string, names []string) []string {
 }
 
 func (r *resolver) crossplane() *crossplane {
-	x := &crossplane{sets: map[Subject][]string{}}
+	x := &crossplane{sets: map[Subject][]string{}, configs: indexProviderConfigs(r.providerConfigs)}
 	for _, s := range r.byScope[clusterScope] {
 		first := len(x.parts)
 		for _, w := range r.running[s] {
@@ -148,12 +157,14 @@ func (r *resolver) crossplane() *crossplane {
 	return x
 }
 
-// withoutOwn leaves out the Objects and Releases for Crossplane and its providers, which may change them for their status.
+// withoutOwn leaves out the objects of providers for Crossplane and its providers, which may change them for their status.
 func (x *crossplane) withoutOwn(s Subject, unknown []string) []string {
 	if !slices.ContainsFunc(x.parts, func(p crossplanePart) bool { return p.account == s && p.Is != kube.CrossplaneRBACManager }) {
 		return unknown
 	}
-	return slices.DeleteFunc(unknown, func(plural string) bool { return plural == "Objects" || plural == "Releases" })
+	return slices.DeleteFunc(unknown, func(plural string) bool {
+		return slices.ContainsFunc(providedTypes, func(t providedType) bool { return t.kind+"s" == plural })
+	})
 }
 
 // note adds what follows from the permissions of the part.
@@ -169,12 +180,27 @@ type crossplaneWay struct {
 	kind, note string
 	keys       []string
 	named      func(names []string) []string // if set, the keys for a rule that names these objects, or none
+	tail       string                        // what the note ends in, after what the ProviderConfigs say, which is the note of an Object
 }
 
 // addSteps adds where grants lead through the objects of Crossplane. It returns the types of those that they can write where no
 // known part takes them.
 func (x *crossplane) addSteps(grants []grant, access *Access, addStep func(proto step, keys ...string)) (unknown []string) {
-	add := func(t *storeType, isTaken bool, ways func(isChange bool) []crossplaneWay, isChange bool) {
+	writers := configWriters{grants: grants}
+	// Only the first step to a ServiceAccount is kept. So of the grants for the objects of a provider, only those with the most
+	// login give a step: the note of another one would say less than the subject reaches.
+	most := map[string]login{}
+	for i := range providedTypes {
+		t := &providedTypes[i]
+		hits := slices.Concat(t.made(grants), t.changed(grants))
+		for j := range hits {
+			l, _ := x.loginFor(t, &writers, grants[hits[j].grant].scope())
+			if old, isSeen := most[t.provider]; !isSeen || l < old {
+				most[t.provider] = l
+			}
+		}
+	}
+	add := func(t *storeType, isTaken bool, ways func(isChange bool) []crossplaneWay, isChange bool, provided *providedType) {
 		hits, change := t.made(grants), ""
 		if isChange {
 			hits, change = t.changed(grants), changeNote
@@ -185,12 +211,19 @@ func (x *crossplane) addSteps(grants []grant, access *Access, addStep func(proto
 		found := ways(isChange)
 		for i := range hits {
 			h := &hits[i]
+			said := ""
+			if provided != nil && isTaken {
+				var l login
+				if l, said = x.loginFor(provided, &writers, grants[h.grant].scope()); l == loginNone || l != most[provided.provider] {
+					continue
+				}
+			}
 			for _, way := range found {
 				keys := way.keys
 				if way.named != nil {
 					keys = way.named(grants[h.grant].rule.ResourceNames)
 				}
-				addStep(step{kind: way.kind, hit: *h, note: joinNotes(way.note, change)}, keys...)
+				addStep(step{kind: way.kind, hit: *h, note: joinNotes(way.note+said, way.tail, change)}, keys...)
 			}
 			isMeant := slices.Contains(h.resources, t.resource) || slices.Contains(h.apiGroups, t.group)
 			if !isTaken && isMeant && grants[h.grant].via == "" { // a group has its own warning
@@ -208,22 +241,21 @@ func (x *crossplane) addSteps(grants []grant, access *Access, addStep func(proto
 		for i := range providedTypes {
 			t := &providedTypes[i]
 			isTaken := slices.ContainsFunc(x.parts, func(p crossplanePart) bool { return p.Is == t.provider })
-			add(&t.storeType, isTaken, func(bool) []crossplaneWay { return x.throughProvider(t.provider, t.kind) }, isChange)
+			add(&t.storeType, isTaken, func(bool) []crossplaneWay { return x.throughProvider(t.provider) }, isChange, t)
 		}
 		for i := range coreTypes {
 			t := &coreTypes[i]
-			add(t, hasCore, func(isChange bool) []crossplaneWay { return x.throughCore(t, isChange, configures, access) }, isChange)
+			add(t, hasCore, func(isChange bool) []crossplaneWay { return x.throughCore(t, isChange, configures, access) }, isChange, nil)
 		}
 	}
 	return unknown
 }
 
-func (x *crossplane) throughProvider(provider, kind string) []crossplaneWay {
+func (x *crossplane) throughProvider(provider string) []crossplaneWay {
 	var ways []crossplaneWay
 	for i := range x.parts {
 		if p := &x.parts[i]; p.Is == provider {
-			note := "the provider makes what " + withArticle(kind) + " describes, with its own permissions if the ProviderConfig says so"
-			ways = append(ways, crossplaneWay{kind: objectStep, note: p.note(note), keys: []string{p.account.String()}})
+			ways = append(ways, crossplaneWay{kind: objectStep, tail: p.note(""), keys: []string{p.account.String()}})
 		}
 	}
 	return ways
@@ -329,7 +361,7 @@ func providerKeys(access *Access) []string {
 }
 
 func withArticle(kind string) string {
-	if kind == "Object" || kind == "Operation" {
+	if strings.HasPrefix(kind, "O") {
 		return "an " + kind
 	}
 	return "a " + kind
